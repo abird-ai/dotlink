@@ -925,7 +925,7 @@ AGENTS.md
 Historical handoff:
 
 ~~~text
-.agents/plans/dotlink-handoff-2026-09-30/
+.agents/archive/2026-q3/notes/handoffs/dotlink-handoff-2026-09-30/
 ~~~
 
 Current handoff:

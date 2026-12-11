@@ -150,7 +150,7 @@ Derivation lives in one place: `TunnelTuning::default()` computes `request_timeo
 - `src/transports/openai.rs` — constants (`:24-32`), client construction (`:353-366`), poll loop and batch drain (`:380-460`), `poll_once` (`:478-520`), `post_terminal` (`:700+`), `apply_response_window` and `retry_delay` (`:888-1056`).
 - `src/backoff.rs` — the shared doubling schedule, with the jitter band and the cap-reachability rules.
 - `src/main.rs` — `RUNTIME_RESTART_BACKOFF`, stop timeout.
-- `.agents/plans/dotlink-tool-surface-2026-10-25/` (DL-080) — landed on 2026-10-25 (`grep`, `patch`, `bedit`, `edit` rework, progress heartbeats); this plan stacks on that and must not reopen it.
+- `.agents/archive/2026-q4/plans/dotlink-tool-surface-2026-10-25/` (DL-080) — landed on 2026-10-25 (`grep`, `patch`, `bedit`, `edit` rework, progress heartbeats); this plan stacks on that and must not reopen it.
 - Journal evidence used for the numbers: pvl-l5 one runtime restart per day at 04:02 local with 958/1265 poll failures in that hour; failure intervals clustered at 0–5 s (fast failure) and 15 s/25 s (held poll, client timeout).
 
 ## Validation

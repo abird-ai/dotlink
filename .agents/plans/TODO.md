@@ -20,8 +20,8 @@
 
 ## Closed
 
-- [x] DL-100 — `716ad06` + follow-ups through `dc7f59b` — 2026-10-26 — MCP modularization, safe writes, transport hardening, and regression coverage — [details](dotlink-tool-review-2026-10-26/README.md)
-- [x] DL-090 — `00e45db` — 2026-10-25 — Tunnel tuning: one validated `TunnelTuning`, concurrency `8 -> 16`, poll batch `25 -> 32` — [details](dotlink-tunnel-tuning-2026-10-25/README.md)
-- [x] DL-080 — `9c4a65e` — 2026-10-25 — Tool surface v2: `grep`, multi-file `edit`, Codex `patch`, `bedit`, `bread`/`bwrite` renames — [details](dotlink-tool-surface-2026-10-25/README.md)
+- [x] DL-100 — `716ad06` + follow-ups through `dc7f59b` — 2026-10-26 — MCP modularization, safe writes, transport hardening, and regression coverage — [details](../archive/2026-q4/plans/dotlink-tool-review-2026-10-26/README.md)
+- [x] DL-090 — `00e45db` — 2026-10-25 — Tunnel tuning: one validated `TunnelTuning`, concurrency `8 -> 16`, poll batch `25 -> 32` — [details](../archive/2026-q4/plans/dotlink-tunnel-tuning-2026-10-25/README.md)
+- [x] DL-080 — `9c4a65e` — 2026-10-25 — Tool surface v2: `grep`, multi-file `edit`, Codex `patch`, `bedit`, `bread`/`bwrite` renames — [details](../archive/2026-q4/plans/dotlink-tool-surface-2026-10-25/README.md)
 - [x] DL-050 — `v0.9.0` — 2026-10-18
 - [x] DL-070 — `v0.9.0` — 2026-10-18

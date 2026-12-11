@@ -266,8 +266,8 @@ loudly.
 
 ## References
 
-- `.agents/plans/dotlink-tool-surface-2026-10-25/` — the surface this reviews.
-- `.agents/plans/dotlink-tunnel-tuning-2026-10-25/` — tunnel tuning.
+- `.agents/archive/2026-q4/plans/dotlink-tool-surface-2026-10-25/` — the surface this reviews.
+- `.agents/archive/2026-q4/plans/dotlink-tunnel-tuning-2026-10-25/` — tunnel tuning.
 - `src/secure_fs.rs` — `stage`, `stage_update`, `stage_create`, `StagedWrite::commit`, `open_child_read`, `open_child_dir`.
 - `src/mutation.rs` — hierarchical directory intention/exclusive locks, with process-local shards.
 - `src/mcp/tools/mod.rs` — walk, glob, markers, `Snapshot`/`Verified`.

@@ -111,7 +111,7 @@ checks pass, in the same session, on the commit you are marking.
 
 ## Historical handoff warning
 
-`.agents/plans/dotlink-handoff-2026-09-30/` contains valuable design history but is not current state. In particular it predates:
+`.agents/archive/2026-q3/notes/handoffs/dotlink-handoff-2026-09-30/` contains valuable design history but is not current state. In particular it predates:
 
 - version 0.6.0;
 - schema v10;

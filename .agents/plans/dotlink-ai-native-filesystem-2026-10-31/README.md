@@ -3897,8 +3897,8 @@ The v2 extension is complete only when:
 
 ## References
 
-- [Tool surface v2](../dotlink-tool-surface-2026-10-25/README.md)
-- [Tool correctness review](../dotlink-tool-review-2026-10-26/README.md)
+- [Tool surface v2](../../archive/2026-q4/plans/dotlink-tool-surface-2026-10-25/README.md)
+- [Tool correctness review](../../archive/2026-q4/plans/dotlink-tool-review-2026-10-26/README.md)
 - [Architecture](../../../docs/ARCHITECTURE.md)
 - [Security](../../../docs/SECURITY.md)
 - [Plan queue](../TODO.md)

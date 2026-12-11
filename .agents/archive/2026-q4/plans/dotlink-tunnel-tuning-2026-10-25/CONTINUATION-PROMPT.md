@@ -11,8 +11,8 @@ You are implementing the `dotlink-tunnel-tuning-2026-10-25` plan in
 
 1. `AGENTS.md` — repository rules (owned changes only, terse comments, signed
    commits, no pushes without explicit confirmation).
-2. `.agents/plans/dotlink-tunnel-tuning-2026-10-25/README.md` — the design.
-3. `.agents/plans/dotlink-tunnel-tuning-2026-10-25/TODO.md` — the checklist you
+2. `.agents/archive/2026-q4/plans/dotlink-tunnel-tuning-2026-10-25/README.md` — the design.
+3. `.agents/archive/2026-q4/plans/dotlink-tunnel-tuning-2026-10-25/TODO.md` — the checklist you
    are filling in.
 4. `src/transports/openai.rs` — constants at `:24-32`, client construction
    `:353-366`, poll loop `:380-460`, `poll_once` `:478-520`, `post_terminal`
