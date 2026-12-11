@@ -2,27 +2,24 @@
 
 <!-- BEGIN common -->
 
-## Shared conventions
+## Common
 
-These are byte-identical across all abird repositories. Repo-specific rules
-follow the markers below.
+### Shared conventions
 
 - **Source of truth.** Live source, tests and executed results outrank dated
-  prose. Start at `.agents/plans/README.md` (overview + spec), then work from
-  `.agents/plans/TODO.md` (the queue).
+  prose. Follow the repository's planning entry point where it has one.
 - **XDG paths.** Where the project owns user config, data, cache or state,
   resolve it under `$XDG_*_HOME/abird/<project>` — an absolute XDG base, falling
   back to `HOME` when unset. No legacy or alternate root.
-- **Shared `.gitignore`.** The block at the top of `.gitignore` is identical
-  across repos; repo-specific entries follow it. Keep it mechanical.
+- **Shared `.gitignore`.** Keep shared blocks mechanical; place repo-specific
+  entries after them.
 - **Preserve other work.** Never revert or overwrite changes you did not make.
 - **Owned changes only.** Commit only the paths you changed for the request.
   Before committing, inspect `git diff --cached --stat`; if it lists files you
   did not touch, stop and ask — unless the user explicitly asked you to include
   them.
-- **Ownership.** A plan directory belongs to the `@owner` on the queue line, and
-  the coordinator alone reconciles `.agents/plans/TODO.md`; do not edit another
-  owner's plan or worktree unless the user explicitly asks.
+- **Ownership.** Do not edit another owner's plan or worktree unless the user
+  explicitly asks. Follow the repository's rules for reconciling shared plans.
 - **Clean pushes.** Do not push from a dirty worktree unless the user explicitly
   asked to include those changes; otherwise commit/stash your own change first,
   or push from a clean temporary worktree.
@@ -39,9 +36,63 @@ follow the markers below.
   or uncommitted work — without explicit user confirmation for each action. A
   request to "commit" or "apply" is not authorization to push.
 
+### Worktrees and scratch
+
+- Add a linked worktree only when isolation is needed and repository rules allow
+  it.
+- Scratch: gitignored `.cache/` in either checkout; a short real temp path only
+  when required. Budget 100 GB per repo across checkouts, check host headroom,
+  and measure by free-space delta (`du` overcounts shared extents).
+- Own your space: keep needed results, clear disposable scratch at closeout even
+  below budget, and when retiring a handed-off worktree with no unique work
+  delete its dedicated scratch/build tree under repo rules. Keep the primary
+  checkout's normal build outputs.
+- Any agent may delete a whole named `.cache/` tree idle >7 days after verifying
+  path and inactivity (mtime alone isn't proof); never prune single files or
+  `.cache/` itself, and leave active, retained or project-managed state. If
+  nothing is safe, stop adding scratch and report it.
+
+### Common language and tooling
+
+#### Store hygiene (Nix)
+
+- Refs: use `.#attr`, `/abs/repo#attr`, `git+file:///abs/repo` (pin `rev` for
+  exact snapshots) or the flake's `self`. Never pass a live checkout to
+  `builtins.getFlake` (`"/abs/repo"`, `"path:/abs/repo"`, `(toString ./.)`) or
+  use CLI `path:` on one: the path fetcher copies the entire tree, including
+  ignored files and generated output, even offline or in a dry run. Use `path:`
+  only for prepared inputs and `--no-link` when nothing is retained. No result
+  links inside build or cache directories: they pin store paths.
+
+#### Rust
+
+When working on a repo-owned Cargo project:
+
+- Primary checkout: plain `cargo` into its normal `target/`, kept warm. Never
+  set `CARGO_TARGET_DIR` or any build-dir override there.
+- Linked worktree only: an absolute
+  `CARGO_TARGET_DIR=<primary>/.cache/build/<worktree-id>/` — under the primary
+  checkout, never the worktree, so seeding reflinks against `<primary>/target`
+  (same filesystem) and the repo keeps one `.cache` to inspect and prune; a
+  relative value would resolve against the CWD. Use repo-specified tooling where
+  it exists; never share `CARGO_BUILD_BUILD_DIR`. Maximize reuse, don't skip:
+  seed the non-workspace (registry) `deps/`, `.fingerprint/` and `build/`
+  entries from the primary `target/` with `cp --reflink=always -a` and preserved
+  relative paths. Cargo matches per unit, so identical-input entries are Fresh
+  and the rest rebuild — a different toolchain, profile, target triple or
+  feature set only reduces reuse, so seed anyway; an rlib without its
+  fingerprint is never Fresh, and `build/` outputs are what kache cannot cover.
+  No reflink support → copy only within the 100 GB budget, or skip. Never seed
+  workspace-crate fingerprints or `incremental/`, and never hardlink or clone
+  the whole target. Verify reuse (`fresh:true` in
+  `cargo build --message-format=json`); keep kache where configured and don't
+  assume it is active in every shell or that a reflink hits.
+- Never prune the primary `target/` to retire a worktree.
+
 <!-- END common -->
 
 <!-- BEGIN repo-specific -->
+
 ## Repository
 
 Use `AGENTS.md` as the first agent-facing entrypoint for the repository.
@@ -49,7 +100,7 @@ All paths and validation commands below are relative to the repository root.
 
 - **XDG project:** `abird/dotlink`.
 
-## Read first
+### Read first
 
 1. `.agents/plans/README.md` for the entry and spec.
 2. `.agents/plans/TODO.md` for plan status and the tick rule.
@@ -63,7 +114,7 @@ All paths and validation commands below are relative to the repository root.
 10. `.agents/docs/nixos-service.md` for declarative service/module and systemd-credential semantics.
 11. `.agents/plans/archive/history/dotlink-handoff-2026-09-30/` only when historical implementation context is specifically needed; it is not current-state authority.
 
-## Current invariants
+### Current invariants
 
 - Config schema is currently **v12**. Compatible older schemas migrate forward through explicit versioned steps (v9 → v10 → v11 → v12), with strict decoding after migration; newer and unsupported older schemas fail closed. OAuth state is separate from JSONC under the Abird XDG state namespace. All nested profile structs (including OAuth) reject unknown fields. Resolve CLI > `DOTLINK_PROFILE` once before selecting config, credentials, Job-session identity or AW bridge target; never fall back on malformed environment bytes. NixOS uses only the typed `profile` option for service identity; reject raw `environment.DOTLINK_PROFILE` and align name validation with Rust. Explicit stdio/serialization CLI choices skip corresponding environment parsing; `--no-tunnel` skips inactive OpenAI environment settings.
 - The launch directory is the internal relative-path base and is read-allowed by default unless `default_allow=false` or `--no-default-allow` is used. An empty-permission saved profile is intentionally valid; `setup::validate_config_structure` checks only persisted structure. `main::Policy::from_args` alone enforces effective minimum capabilities after merging CLI grants and denies (including the readable-directory requirement for shell). `--no-default-allow` and a truly ungranted run must continue failing closed.
@@ -89,13 +140,15 @@ All paths and validation commands below are relative to the repository root.
 - **Failure recovery:** `recovery::Recovery` is the one failure taxonomy (`Runtime` in-process restart, `Process` default, `Operator` = exit `CONFIG`/78, `Unconfigured` = exit `NOTCONFIGURED`/6, which is not a failure: first-run setup is still pending, so a supervisor stops cleanly). Classify at the source and never by elimination. `Operator` covers planning content (`recovery::config_failure`; I/O-caused planning errors restart), sandbox policy the shell cannot enforce and out-of-range limits (tagged in `LocalMachine::new`), and OpenAI key/tunnel rejections that persist for the confirmation window (60 s); one 401/403/404 keeps retrying. The process-wide `openai::ProcessState` owns both that rejection window and the non-idempotent request replay ledger across in-process runtime restarts; accepted polls resolve only rejection history, while replay authority is retired only by its own positive-delivery/tombstone transitions. Unreadable or absent explicit credential files restart. Unclassified or lost tags restart the process; cleanup failures override the primary class; one-shot commands and clap usage errors keep their conventional exit codes (1 and 2). Under NixOS, systemd 255 or newer uses `Restart=always` plus `RestartPreventExitStatus=2 CONFIG NOTCONFIGURED` and `SuccessExitStatus=NOTCONFIGURED`: exit 0, clean signals and all failures except 2/78 restart after 2 s doubling to 10 min, while an unconfigured service goes inactive as a success, and explicit stop/restart jobs remain authoritative. There is no start fuse; OOM handling stays at the systemd default. Ten minutes of uptime send `RESTART_RESET=1`; systemd 255–257 warn because only 258 or newer applies it. Ctrl+C and SIGTERM latch once for the process (`shutdown::Shutdown`), so a signal is never lost across runtime restarts. Supervisor variables are captured and removed before threads start; credential variables are hidden from every child via `credentials::hide_from_child`.
 - **Credential lifecycle:** --print-id and --list-tools are configuration-only: neither may read Runtime keys, initialize transports, host services or private state. Resolve explicit env/file credentials before reading a saved Runtime key; active file credentials are read once and carry their descriptor-verified protected target into runtime construction. Never open dormant OpenAI/ngrok credential files. Active saved credentials fail closed when unusable, but explicit overrides and profile management/replacement remain recoverable. Credential generations are pruned only after durable rotation, retaining selected/prior generations through unrelated edits; interrupted deletion remains retryable. A running OAuth server selects the current committed owner generation on each password check, including a post-verify selection recheck; deleting a saved profile never falls back to legacy. Token/code validation precedes consumption; authorization-code redemption uses a short claim without holding its mutex across durable I/O, and temporary store failures return retryable HTTP 503 without burning the code. Argon2 workers retain permits after request cancellation until their uncancellable OS work exits; CIMD uses cancellable async system DNS, so timeout/cancellation releases its full lease immediately; missing system DNS disables CIMD without blocking registered-client OAuth. Public token exchanges have bounded admission and never hold the access-token mutex during durable state work; access-token poison recovery is consistent across publication/validation/revocation, and revocation has no anonymously exhaustible rolling-minute quota. A version-checked read-only index of refresh grants and registered DCR clients rejects definite unknown grants before expensive state work without rejecting fresh cross-process grants; contention/version races fall through to authoritative work, while stable malformed state returns retryable unavailability without repeated parsing. Public OAuth client IDs have separate DCR and HTTPS CIMD namespaces; public errors never expose private control-plane file paths or parser details. Private control-plane files use symmetric read/write ceilings through `bounded` (OAuth 16 MiB, profiles 4 MiB, credential files 16 KiB); serialize and validate before replacement, and reject Unix special files without blocking. Windows OAuth state cache invalidation uses native file identity, not timestamps alone. Pending OAuth clients/authorizations use shared non-evicting admission with every redirect/client share, a four-entry requester-within-redirect/client share, an eight-entry overall trusted-requester share, and explicit 429s. Trusted requester identity comes only from the direct TCP peer or authenticated ngrok tunnel metadata: ports are ignored, mapped IPv6 normalizes to IPv4, IPv6 groups by /48, loopback is one local identity, and forwarded headers remain untrusted. Owner consent POST claims remain reserved through async verification and automatically release on cancellation; password work admits six rolling-minute starts per trusted requester under two global workers, charges both consent-creation and POST source identities, and never evicts active requester history; terminal success/denial or expired/full DCR promotion consumes exactly once, while transient storage failures preserve the claim. Authorization-code, access-token and refresh-grant capacity prunes only expired entries and never evicts live grants; access tokens also have a per-client share, failed issuance preserves the original credential, and an authoritatively revoked DCR client consumes its terminal code. Untrusted client display names neutralize control, line-separator and bidi characters before UI/terminal output. CIMD admits at most two in-flight and 12 rolling-minute starts per requester plus four process-wide; its bounded requester table never evicts live history, and private literal IPs are rejected before admission. Pending owner authorization retries share one bounded insertion/recovery path. One outer Host allowlist covers MCP and every OAuth route, normalizes mapped IPs, returns 400 for malformed/conflicting authorities, and trusts only exact configured public/listener authorities. SEP-2243 HTTP/OpenAI calls reject unknown policy tool names before rmcp's negative schema cache; network preflight shares the exact request-body ceiling. Ngrok connections are served directly with their authenticated edge peer metadata; no forwarding header or loopback proxy establishes identity. HTTP route futures cancel first, accepted IO force-closes at the drain bound, and bounded ngrok tunnel/session close completes before restart; a drain timeout is a cleanup failure, and cleanup failure takes precedence over restart requests to prevent replacement-runtime overlap. Shell progress notification backpressure must not cross process deadlines.
 
-## Plans and parallel work
+### Plans and parallel work
 
 Plan status and checklists follow `.agents/plans/README.md`; the plan record
 lives in `.agents/plans/`. Do not add a private evidence file or a second status
 log.
 
-## Validation before commit
+### Repository language and tooling
+
+#### Validation before commit
 
 ```bash
 cargo fmt --check
