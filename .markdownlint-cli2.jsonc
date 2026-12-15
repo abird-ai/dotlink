@@ -5,8 +5,7 @@
     ".kilo/**",
     "node_modules/**",
     "dist/**",
-    // Agent scratch under .agents/runs/ is gitignored, not repository docs.
-    ".agents/runs/*/**"
+    ".cache/**"
   ],
   "config": {
     // Prose uses editor soft wrapping; changelog sections repeat standard headings.
