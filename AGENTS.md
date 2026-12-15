@@ -72,6 +72,29 @@
   or uncommitted work — without explicit user confirmation for each action. A
   request to "commit" or "apply" is not authorization to push.
 
+### Working material and commit hygiene
+
+- **Do not commit generated evidence.** Logs, profiles, captures, dumps,
+  comparison outputs, experiment exports, per-run manifests and hash receipts
+  belong in ignored `.cache/` from creation. Remove them after the decision. A
+  tool reading a generated candidate does not make it a source asset.
+- Keep maintained code, selected product assets, original source/provenance and
+  minimal reusable test fixtures with their normal source owners. Experiments
+  take explicit input/output paths; builds and CI must not know plan phases,
+  dated run directories or special exclusions for abandoned experiments.
+- Update the owning README/TODO in place with current decisions, remaining work
+  and brief relevant results. Git holds implementation history. Do not create
+  checkpoint receipts, copied evidence inventories or executable pins merely to
+  record progress. Functional content hashes and dependency locks remain part of
+  their actual contracts.
+- Before staging, inspect new files as well as the diff: distinguish maintained
+  inputs from disposable outputs. A general request to commit completed work
+  does not authorize adding diagnostics or intermediate artifacts. Stage only
+  intended source, documentation and product assets; never force-add scratch.
+- These rules govern older plans and shared templates. Do not reinterpret
+  requests for continuity, verification or comprehensive context as permission
+  to retain run output or create another evidence system.
+
 ### Worktrees and scratch
 
 - Add linked worktrees only when isolation is needed and repository rules
@@ -91,6 +114,17 @@
   safe, stop adding scratch and report it.
 
 ### Common language and tooling
+
+#### Linked builds
+
+Where linked checkouts are permitted, enter the root development shell in the
+checkout you build. Re-enter when switching checkouts. Use normal build commands
+there. For scripts, `worktree exec -- COMMAND …` prepares the current checkout
+automatically. `worktree prepare [checkout]` is optional.
+
+Use Git’s worktree ID for managed outputs under
+`<primary>/.cache/build/<git-id>/`. Keep primary defaults. No separate
+registration, ownership tokens or command leases.
 
 #### Store hygiene (Nix)
 
@@ -120,12 +154,9 @@ For repo-owned Cargo projects:
 - **Primary.** Plain `cargo`, normal warm `target/`. Never set
   `CARGO_TARGET_DIR` or other build-dir overrides there. Never prune primary
   outputs to retire worktrees.
-- **Linked.** Use repo-specified tooling where available. Never share
-  `CARGO_BUILD_BUILD_DIR`. With a managed helper, run `prepare` from the primary
-  before compiling and `worktree exec -- …` in the linked checkout. Let it own
-  paths, locks and seeding; never override paths, bypass busy leases or adopt
-  stale outputs.
-- **Manual fallback.** Only in linked worktrees without a helper, set an
+- **Linked.** Use repository tooling for isolated targets and seeding. Never
+  share `CARGO_BUILD_BUILD_DIR` or override managed paths.
+- **Manual fallback.** Only in linked worktrees without such tooling, set an
   absolute `CARGO_TARGET_DIR=<primary>/.cache/build/<worktree-id>/` under the
   primary, never the worktree. Relative paths resolve against CWD. The same
   filesystem enables reflinks from `<primary>/target`; one `.cache/` simplifies
@@ -154,10 +185,9 @@ For repo-owned Cargo projects:
 - Keep current repo-wide architecture, design, UX, contracts and runbooks in
   `.agents/docs/`. Keep useful working notes in `.agents/docs/notes/`, organized
   by subject or owner; promote durable conclusions into the owning doc.
-- Keep plan-specific design, research and verification with the plan in
-  `.agents/plans/`. Use `.agents/runs/` for scratch and coordination and
-  `.agents/skills/` for reusable agent instructions. Create optional directories
-  only when needed; do not sweep runs or skills into the archive.
+- Keep plan-specific design, research and concise results in `.agents/plans/`.
+  Put transient coordination, diagnostic scripts and run output in ignored
+  `.cache/`; `.agents` is not a scratch or build-output directory.
 
 ### Archive consolidation
 
@@ -168,19 +198,21 @@ For repo-owned Cargo projects:
 - Verify the actual checklist, required gates and owning design before moving a
   plan. A Closed label or an accepted checkpoint is not proof of full
   completion. Do not archive an incomplete, blocked or paused plan without
-  explicit user authorization for that plan. Keep current guidance and evidence
-  with its owner. Archive a completed checkpoint or superseded snapshot from
-  unfinished work only when the remaining scope stays visible with the live
-  owner.
+  explicit user authorization for that plan. Keep current guidance and concise
+  conclusions with the owner. Archive a completed checkpoint or superseded
+  snapshot from unfinished work only if remaining scope stays visible with the
+  live owner.
+- Archive durable design, decisions and provenance, not raw run output. Use Git
+  for previous implementations and experiment history.
 - Use `.agents/archive/<year>-q<n>/{plans,docs,notes}/` (e.g. `2026-q4`). File
   by plan closure, document supersession or the events a note records, not by
   the move date. Create only populated buckets: `plans/` for plan records and
   standalone checkpoints, `docs/` for superseded standalone docs, and `notes/`
   for retired notes and handoffs.
-- Preserve stable plan IDs, multi-file plan directories, provenance and exact
-  verification. Update Closed index links and other references in the same
-  change. When reopening an archived plan, restore it to the live layout and
-  repair references.
+- Preserve stable plan IDs, multi-file plan directories and exact verification
+  details needed to support the conclusions. Update Closed index links and other
+  references in the same change. When reopening an archived plan, restore it to
+  the live layout and repair references.
 
 <!-- END common -->
 
@@ -232,6 +264,16 @@ All paths and validation commands below are relative to the repository root.
 - **Unsandboxed Unix shell:** cleanup kills the command's process group; `setsid` descendants may escape. Only Bubblewrap provides the default stronger PID-namespace lifecycle. Do not claim all unsandboxed descendants are contained.
 - **Failure recovery:** `recovery::Recovery` is the one failure taxonomy (`Runtime` in-process restart, `Process` default, `Operator` = exit `CONFIG`/78, `Unconfigured` = exit `NOTCONFIGURED`/6, which is not a failure: first-run setup is still pending, so a supervisor stops cleanly). Classify at the source and never by elimination. `Operator` covers planning content (`recovery::config_failure`; I/O-caused planning errors restart), sandbox policy the shell cannot enforce and out-of-range limits (tagged in `LocalMachine::new`), and OpenAI key/tunnel rejections that persist for the confirmation window (60 s); one 401/403/404 keeps retrying. The process-wide `openai::ProcessState` owns both that rejection window and the non-idempotent request replay ledger across in-process runtime restarts; accepted polls resolve only rejection history, while replay authority is retired only by its own positive-delivery/tombstone transitions. Unreadable or absent explicit credential files restart. Unclassified or lost tags restart the process; cleanup failures override the primary class; one-shot commands and clap usage errors keep their conventional exit codes (1 and 2). Under NixOS, systemd 255 or newer uses `Restart=always` plus `RestartPreventExitStatus=2 CONFIG NOTCONFIGURED` and `SuccessExitStatus=NOTCONFIGURED`: exit 0, clean signals and all failures except 2/78 restart after 2 s doubling to 10 min, while an unconfigured service goes inactive as a success, and explicit stop/restart jobs remain authoritative. There is no start fuse; OOM handling stays at the systemd default. Ten minutes of uptime send `RESTART_RESET=1`; systemd 255–257 warn because only 258 or newer applies it. Ctrl+C and SIGTERM latch once for the process (`shutdown::Shutdown`), so a signal is never lost across runtime restarts. Supervisor variables are captured and removed before threads start; credential variables are hidden from every child via `credentials::hide_from_child`.
 - **Credential lifecycle:** --print-id and --list-tools are configuration-only: neither may read Runtime keys, initialize transports, host services or private state. Resolve explicit env/file credentials before reading a saved Runtime key; active file credentials are read once and carry their descriptor-verified protected target into runtime construction. Never open dormant OpenAI/ngrok credential files. Active saved credentials fail closed when unusable, but explicit overrides and profile management/replacement remain recoverable. Credential generations are pruned only after durable rotation, retaining selected/prior generations through unrelated edits; interrupted deletion remains retryable. A running OAuth server selects the current committed owner generation on each password check, including a post-verify selection recheck; deleting a saved profile never falls back to legacy. Token/code validation precedes consumption; authorization-code redemption uses a short claim without holding its mutex across durable I/O, and temporary store failures return retryable HTTP 503 without burning the code. Argon2 workers retain permits after request cancellation until their uncancellable OS work exits; CIMD uses cancellable async system DNS, so timeout/cancellation releases its full lease immediately; missing system DNS disables CIMD without blocking registered-client OAuth. Public token exchanges have bounded admission and never hold the access-token mutex during durable state work; access-token poison recovery is consistent across publication/validation/revocation, and revocation has no anonymously exhaustible rolling-minute quota. A version-checked read-only index of refresh grants and registered DCR clients rejects definite unknown grants before expensive state work without rejecting fresh cross-process grants; contention/version races fall through to authoritative work, while stable malformed state returns retryable unavailability without repeated parsing. Public OAuth client IDs have separate DCR and HTTPS CIMD namespaces; public errors never expose private control-plane file paths or parser details. Private control-plane files use symmetric read/write ceilings through `bounded` (OAuth 16 MiB, profiles 4 MiB, credential files 16 KiB); serialize and validate before replacement, and reject Unix special files without blocking. Windows OAuth state cache invalidation uses native file identity, not timestamps alone. Pending OAuth clients/authorizations use shared non-evicting admission with every redirect/client share, a four-entry requester-within-redirect/client share, an eight-entry overall trusted-requester share, and explicit 429s. Trusted requester identity comes only from the direct TCP peer or authenticated ngrok tunnel metadata: ports are ignored, mapped IPv6 normalizes to IPv4, IPv6 groups by /48, loopback is one local identity, and forwarded headers remain untrusted. Owner consent POST claims remain reserved through async verification and automatically release on cancellation; password work admits six rolling-minute starts per trusted requester under two global workers, charges both consent-creation and POST source identities, and never evicts active requester history; terminal success/denial or expired/full DCR promotion consumes exactly once, while transient storage failures preserve the claim. Authorization-code, access-token and refresh-grant capacity prunes only expired entries and never evicts live grants; access tokens also have a per-client share, failed issuance preserves the original credential, and an authoritatively revoked DCR client consumes its terminal code. Untrusted client display names neutralize control, line-separator and bidi characters before UI/terminal output. CIMD admits at most two in-flight and 12 rolling-minute starts per requester plus four process-wide; its bounded requester table never evicts live history, and private literal IPs are rejected before admission. Pending owner authorization retries share one bounded insertion/recovery path. One outer Host allowlist covers MCP and every OAuth route, normalizes mapped IPs, returns 400 for malformed/conflicting authorities, and trusts only exact configured public/listener authorities. SEP-2243 HTTP/OpenAI calls reject unknown policy tool names before rmcp's negative schema cache; network preflight shares the exact request-body ceiling. Ngrok connections are served directly with their authenticated edge peer metadata; no forwarding header or loopback proxy establishes identity. HTTP route futures cancel first, accepted IO force-closes at the drain bound, and bounded ngrok tunnel/session close completes before restart; a drain timeout is a cleanup failure, and cleanup failure takes precedence over restart requests to prevent replacement-runtime overlap. Shell progress notification backpressure must not cross process deadlines.
+
+### Checkout policy
+
+- `main` is the only persistent local branch and checkout. Do not create
+  additional branches or worktrees for routine implementation, profiling
+  or review. Use bounded external scratch for exceptional isolation;
+  reconcile or discard it before the checkpoint or closeout. Do not
+  duplicate primary build caches.
+- Use plain Cargo in the root development shell with the normal warm
+  `target/`. Worktree tooling does not override the single-checkout policy.
 
 ### Repository language and tooling
 
