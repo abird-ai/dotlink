@@ -10,7 +10,8 @@ result-*
 # Common build and dep dirs
 /tmp/
 /.cache/
-**/target/
+# Cargo targets can be directories or symlinks.
+**/target
 **/node_modules/
 **/dist/
 .venv
