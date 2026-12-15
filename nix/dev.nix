@@ -1,13 +1,15 @@
 {native}: let
   inherit (native) pkgs;
+  worktree = import ./worktree {inherit pkgs;};
 in {
   shell = native.craneLib.devShell {
-    checks = {
-      inherit (native) tests clippy;
-    };
-
+    # Keep package checks in nix/checks.nix; shell entry needs no Cargo sources.
+    shellHook = worktree.shellHook;
     packages =
       [
+        worktree
+        pkgs.rsync
+        pkgs.zstd
         pkgs.alejandra
         pkgs.markdownlint-cli2
       ]
