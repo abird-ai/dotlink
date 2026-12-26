@@ -323,7 +323,7 @@ Still dotlink-owned. Reject module-owned keys in
 - `DOTLINK_SSH_AGENT_SOCKET`.
 
 Allow unrelated environment such as `DOTLINK_VERBOSITY`, `RUST_LOG`, XDG
-variables and, once the deferred sandbox plan is promoted, `DOTLINK_MOUNTS`.
+variables and `DOTLINK_MOUNTS`.
 
 ### v0.17.5 shell deadline / outside-exit projection — `a1f8505`, `f9537bb`
 
@@ -345,24 +345,11 @@ Adapt, do not copy verbatim. Current main uses:
 - 30-minute ReceiptProfile guidance;
 - `io.abird/receipt` timestamps.
 
-## Explicitly deferred sandbox/config-v13 work
+## Separate sandbox/config-v13 work
 
-No generic mount/config-v13 implementation belongs to this active plan.
-
-The AW frozen design is:
-
-- `../../../../aw/.agents/plans/017-sandbox-mount-convergence-2026-11-18/`
-
-Until explicit user promotion, do not add:
-
-- config v13;
-- profile `mounts`;
-- `DOTLINK_MOUNTS`;
-- `--mount`;
-- generic `src/mounts.rs` equivalent;
-- developer-cache generic-mount convergence.
-
-The release v0.17.2/v0.17.3 mount code remains reference material only.
+The owner promoted the [sandbox consumer plan](../017-sandbox-consumer-deferred-2026-11-18/TODO.md).
+AW owns generic mount semantics; dotlink owns profile migration, discovery,
+CLI/environment and service policy. This does not reopen D1–D7.
 
 ## Release items already satisfied
 
@@ -387,6 +374,6 @@ main/shared AW already supersede:
 4. convert dotlink to shared consumers one semantic area at a time;
 5. remove a dotlink-local generic mechanism only after focused parity tests pass;
 6. preserve the existing outer OpenAI replay ledger;
-7. keep sandbox frozen;
+7. track sandbox convergence separately;
 8. run full v0.17.x semantic equivalence through the current local 0.17.5 reference;
 9. version/tag/release only as a separate authorized action.

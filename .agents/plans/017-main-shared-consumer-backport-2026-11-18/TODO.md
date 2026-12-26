@@ -272,10 +272,10 @@ Exact post-repin D4-D7 edit/deletion/test order is frozen in
       Locked all-target/all-feature check, strict Clippy, rustfmt and
       `git diff --check` are green.
 
-### Deferred DS — sandbox/config-v13
+### DS — sandbox/config-v13
 
-- [ ] **DO NOT IMPLEMENT without explicit user promotion.**
-- [ ] Follow the frozen AW sandbox plan only after promotion.
+The owner promoted the [sibling consumer plan](../017-sandbox-consumer-deferred-2026-11-18/TODO.md).
+Implementation and verification live there.
 
 ## Tests and verification
 
@@ -393,9 +393,18 @@ a reproduced regression.
       removed; dotlink consumes the corrected shared
       `ProcessTerminal::status()` directly from the published AW pin.
 
+### Job baseline outside the mount scope
+
+- [ ] Reconcile the existing Job changes separately. With unrelated edits
+      excluded, `unproven_cancel_or_timeout_preserves_reason_as_fail_incomplete`
+      expects failure instead of unknown, and
+      `finite_get_node_settles_before_unrelated_graph_sibling` sees an early
+      root settlement. Both reproduce on `c054bcc` (AW `20a63a4d`) and
+      `a1c4fe8` (AW `f711e95c`). The working tree passes with the pre-existing
+      Job changes. See the [consumer checks](../017-sandbox-consumer-deferred-2026-11-18/TODO.md).
+
 ### Remaining external / deferred boundaries
 
 - [ ] Native Windows Job Object and macOS runtime/deployment validation remain
       external to this L5 Linux checkpoint.
 - [ ] Trusted-selector Bubblewrap runtime smoke remains host-gated.
-- [ ] Sandbox/config-v13 remains frozen pending explicit user promotion.
