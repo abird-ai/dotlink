@@ -77,7 +77,7 @@ fn replay_job_control_disclosed(
         .is_ok_and(|(id, node)| machine.jobs.standalone_status(id, node).is_ok())
 }
 
-fn result_fits(
+pub(super) fn result_fits(
     machine: &LocalMachine,
     operation: aw_tools::OperationId,
     result: &CallToolResult,
@@ -491,89 +491,65 @@ struct JobsCancelArgs {
 
 #[tool_router(router = "jobs_router", vis = "pub(crate)")]
 impl LocalMachine {
+    fn synchronous_graph_result(
+        &self,
+        id: &str,
+        budget: Option<usize>,
+    ) -> anyhow::Result<Option<CallToolResult>> {
+        let limit = budget
+            .unwrap_or(self.config.max_output_bytes)
+            .min(self.config.max_output_bytes)
+            .max(1);
+        Ok(self
+            .jobs
+            .render_graph_result(id, limit)?
+            .map(ok_text)
+            .filter(|result| result_fits(self, aw_tools::OperationId::Batch, result, budget)))
+    }
+
+    pub(super) fn graph_response_from_handoff(
+        &self,
+        id: &str,
+        handoff: JobHandoff,
+        budget: Option<usize>,
+    ) -> anyhow::Result<CallToolResult> {
+        match handoff {
+            JobHandoff::Compatibility(Some(receipt)) => Ok(receipt),
+            JobHandoff::Compatibility(None) => {
+                let reference = crate::jobs::JobManager::standalone_ref(id, None)?;
+                let result = bounded_job_handoff(self, &reference, budget);
+                if result.is_error.unwrap_or(false) {
+                    anyhow::bail!("Graph handoff is unavailable within the response budget");
+                }
+                Ok(result)
+            }
+            JobHandoff::Synchronous => {
+                self.synchronous_graph_result(id, budget)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "committed synchronous Graph result no longer fits the request budget"
+                    )
+                })
+            }
+            JobHandoff::NativeTask(_) => {
+                anyhow::bail!("Graph response was unexpectedly committed as a native Task")
+            }
+        }
+    }
+
     async fn finish_graph_call(
         &self,
         id: &str,
         deadline: Option<tokio::time::Instant>,
         result_budget: Option<usize>,
-    ) -> CallToolResult {
-        let reference = match crate::jobs::JobManager::standalone_ref(id, None) {
-            Ok(reference) => reference,
-            Err(error) => return tool_error(error),
-        };
-        match self.jobs.wait_until(id, deadline).await {
-            Ok(JobWait::Pending) => match self.jobs.expose_compatibility(id) {
-                Ok(_) => bounded_job_handoff(self, &reference, result_budget),
-                Err(error) => tool_error(error),
-            },
-            Err(error) => tool_error(error),
-            Ok(JobWait::Terminal) => {
-                let render_budget = result_budget
-                    .unwrap_or(self.config.max_output_bytes)
-                    .min(self.config.max_output_bytes)
-                    .max(1);
-                match self.jobs.render_graph_result(id, render_budget) {
-                    Ok(Some(text)) => {
-                        let result = ok_text(text);
-                        if !result_fits(self, aw_tools::OperationId::Batch, &result, result_budget)
-                        {
-                            let _ = self.jobs.expose_compatibility(id);
-                            return bounded_job_handoff(self, &reference, result_budget);
-                        }
-                        match self.jobs.mark_synchronous_result(id) {
-                            Ok(_) => result,
-                            Err(error) => tool_error(error),
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = self.jobs.expose_compatibility(id);
-                        bounded_job_handoff(self, &reference, result_budget)
-                    }
-                    Err(error) => tool_error(error),
-                }
-            }
+    ) -> anyhow::Result<CallToolResult> {
+        if matches!(self.jobs.wait_until(id, deadline).await?, JobWait::Terminal)
+            && let Some(result) = self.synchronous_graph_result(id, result_budget)?
+            && self.jobs.mark_synchronous_result(id)? == crate::jobs::JobDisposition::Synchronous
+        {
+            return Ok(result);
         }
-    }
-
-    async fn replay_graph_response(
-        &self,
-        id: &str,
-        result_budget: Option<usize>,
-    ) -> Option<CallToolResult> {
-        match self.jobs.replay_handoff(id) {
-            Ok(None) => None,
-            Err(error) => Some(tool_error(error)),
-            Ok(Some(JobHandoff::Compatibility(_))) => Some(
-                crate::jobs::JobManager::standalone_ref(id, None)
-                    .map(|reference| bounded_job_handoff(self, &reference, result_budget))
-                    .unwrap_or_else(tool_error),
-            ),
-            Ok(Some(JobHandoff::Synchronous)) => {
-                let render_budget = result_budget
-                    .unwrap_or(self.config.max_output_bytes)
-                    .min(self.config.max_output_bytes)
-                    .max(1);
-                Some(match self.jobs.render_graph_result(id, render_budget) {
-                    Ok(Some(text)) => {
-                        let result = ok_text(text);
-                        if result_fits(self, aw_tools::OperationId::Batch, &result, result_budget) {
-                            result
-                        } else {
-                            tool_error(
-                                "committed synchronous Graph result no longer fits the request budget",
-                            )
-                        }
-                    }
-                    Ok(None) => tool_error(
-                        "committed synchronous Graph result no longer fits its response budget",
-                    ),
-                    Err(error) => tool_error(error),
-                })
-            }
-            Ok(Some(JobHandoff::NativeTask(_))) => Some(tool_error(
-                "Graph response was unexpectedly committed as a native Task",
-            )),
-        }
+        let handoff = self.jobs.handoff(id, false, result_budget)?;
+        self.graph_response_from_handoff(id, handoff, result_budget)
     }
 
     #[tool(
@@ -669,32 +645,53 @@ impl LocalMachine {
             );
         }
 
-        let prepared = match graph::prepare(self, args.ops).await {
-            Ok(prepared) => prepared,
+        let started = match self.jobs.resume_request(request_key.as_deref()) {
+            Ok(Some(started)) => started,
+            Err(error) => return tool_error(error),
+            Ok(None) => {
+                let prepared = match graph::prepare(self, args.ops).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => return tool_error(error),
+                };
+                match graph::start(self, prepared, None, request_key.clone(), background).await {
+                    Ok(started) => started,
+                    Err(error) => return tool_error(error),
+                }
+            }
+        };
+        let id = &started.id;
+        let replay = if !started.is_new || background {
+            match self.jobs.replay_handoff(id) {
+                Ok(value) => value,
+                Err(error) => return tool_error(error),
+            }
+        } else {
+            None
+        };
+        let response = if let Some(handoff) = replay {
+            self.graph_response_from_handoff(id, handoff, result_budget)
+        } else {
+            let deadline = self
+                .request_sync_budget_millis(&context)
+                .and_then(|millis| {
+                    tokio::time::Instant::now()
+                        .checked_add(std::time::Duration::from_millis(millis))
+                });
+            self.finish_graph_call(id, deadline, result_budget).await
+        };
+        let mut result = match response {
+            Ok(result) => result,
             Err(error) => return tool_error(error),
         };
-        let started = match graph::start(self, prepared, None, request_key, background).await {
-            Ok(started) => started,
-            Err(error) => return tool_error(error),
-        };
-        if !started.is_new
-            && let Some(response) = self.replay_graph_response(&started.id, result_budget).await
-        {
-            return response;
+        if let Err(error) = self.bind_job_receipt(
+            id,
+            request_key.as_deref(),
+            aw_tools::OperationId::Batch,
+            &mut result,
+        ) {
+            return tool_error(error);
         }
-        if background {
-            return match crate::jobs::JobManager::standalone_ref(&started.id, None) {
-                Ok(reference) => bounded_job_handoff(self, &reference, result_budget),
-                Err(error) => tool_error(error),
-            };
-        }
-        let deadline = self
-            .request_sync_budget_millis(&context)
-            .and_then(|millis| {
-                tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(millis))
-            });
-        self.finish_graph_call(&started.id, deadline, result_budget)
-            .await
+        result
     }
 
     #[tool(
@@ -1850,7 +1847,8 @@ mod tests {
             .unwrap();
         let result = machine
             .finish_graph_call(&started.id, None, Some(budget))
-            .await;
+            .await
+            .unwrap();
         assert!(!result.is_error.unwrap_or(false), "{result:?}");
         let result_text = &result.content[0].as_text().unwrap().text;
         assert_eq!(
@@ -1861,8 +1859,11 @@ mod tests {
         assert!(!result_text.contains("long-line"), "{result_text}");
         assert!(crate::mcp::serialized_json_len(&result).unwrap() <= budget);
         let repeated = machine
-            .replay_graph_response(&started.id, Some(budget))
-            .await
+            .graph_response_from_handoff(
+                &started.id,
+                machine.jobs.replay_handoff(&started.id).unwrap().unwrap(),
+                Some(budget),
+            )
             .unwrap();
         assert!(!repeated.is_error.unwrap_or(false), "{repeated:?}");
         let repeated_text = &repeated.content[0].as_text().unwrap().text;

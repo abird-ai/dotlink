@@ -558,7 +558,7 @@ impl JobDisposition {
 #[derive(Debug)]
 pub(crate) enum JobHandoff {
     Synchronous,
-    Compatibility(CallToolResult),
+    Compatibility(Option<CallToolResult>),
     NativeTask(Task),
 }
 
@@ -659,6 +659,14 @@ pub(crate) struct ProcessInputRequest {
     pub(crate) response: oneshot::Sender<std::result::Result<(), String>>,
 }
 
+// Synchronous bytes stay in the Job spool. Only the compact handoff is
+// time-dependent and must be frozen alongside the first receipt timestamp.
+struct RequestReceipt {
+    operation: OperationId,
+    ts: u64,
+    handoff: Option<Box<CallToolResult>>,
+}
+
 struct JobEntry {
     id: String,
     created: Instant,
@@ -673,6 +681,7 @@ struct JobEntry {
     /// First successful materialization time of the immutable native MCP Task
     /// result. Exact Task replay reuses this timestamp.
     task_result_ts: Option<u64>,
+    request_receipt: Option<RequestReceipt>,
     terminal_at: Option<Instant>,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
@@ -2445,6 +2454,58 @@ impl JobManager {
         Ok(())
     }
 
+    /// Reattach before mutable Graph preparation. Spawn repeats this check
+    /// under the admission lock in case another attempt won the race.
+    pub(crate) fn resume_request(&self, key: Option<&str>) -> Result<Option<JobStart>> {
+        let Some(key) = key else { return Ok(None) };
+        sweep_expired(&self.inner);
+        let mut state = self.inner.state.lock().expect("job manager lock");
+        self.resume_request_locked(&mut state, Some(key))
+    }
+
+    fn resume_request_locked(
+        &self,
+        state: &mut JobState,
+        request_key: Option<&str>,
+    ) -> Result<Option<JobStart>> {
+        if state.closed || self.inner.closed.load(Ordering::Acquire) {
+            bail!("job session is shutting down");
+        }
+        if let Some(key) = request_key
+            && let Some(id) = state.request_jobs.get(key).cloned()
+        {
+            let needs_slot = state.jobs.get(&id).is_some_and(|entry| {
+                entry.disposition == JobDisposition::Pending
+                    && entry.response_attempts == 0
+                    && entry.retention == RetentionClass::TransportOnly
+            });
+            if needs_slot && !ensure_retained_capacity(state, 1) {
+                bail!(
+                    "too many retained shell jobs ({MAX_RETAINED_JOBS}); wait for retained jobs to expire or acknowledge output before retrying this delivery"
+                );
+            }
+            if let Some(entry) = state.jobs.get_mut(&id) {
+                if needs_slot {
+                    entry.retention = RetentionClass::Ordinary;
+                }
+                let response_attempt = (entry.disposition == JobDisposition::Pending).then(|| {
+                    entry.response_attempts = entry.response_attempts.saturating_add(1);
+                    ResponseAttemptGuard {
+                        inner: Arc::downgrade(&self.inner),
+                        id: id.clone(),
+                    }
+                });
+                return Ok(Some(JobStart {
+                    id,
+                    is_new: false,
+                    _response_attempt: response_attempt,
+                }));
+            }
+            state.request_jobs.remove(key);
+        }
+        Ok(None)
+    }
+
     /// Atomically admit, register and own one runner. If `request_key` was
     /// already admitted, the existing job id is returned and `runner` is never
     /// invoked. Holding the state lock across spawn/registration closes the
@@ -2468,40 +2529,8 @@ impl JobManager {
         self.ensure_session_initialized()?;
         sweep_expired(&self.inner);
         let mut state = self.inner.state.lock().expect("job manager lock");
-        if state.closed || self.inner.closed.load(Ordering::Acquire) {
-            bail!("job session is shutting down");
-        }
-        if let Some(key) = request_key.as_ref()
-            && let Some(id) = state.request_jobs.get(key).cloned()
-        {
-            let needs_slot = state.jobs.get(&id).is_some_and(|entry| {
-                entry.disposition == JobDisposition::Pending
-                    && entry.response_attempts == 0
-                    && entry.retention == RetentionClass::TransportOnly
-            });
-            if needs_slot && !ensure_retained_capacity(&mut state, 1) {
-                bail!(
-                    "too many retained shell jobs ({MAX_RETAINED_JOBS}); wait for retained jobs to expire or acknowledge output before retrying this delivery"
-                );
-            }
-            if let Some(entry) = state.jobs.get_mut(&id) {
-                if needs_slot {
-                    entry.retention = RetentionClass::Ordinary;
-                }
-                let response_attempt = (entry.disposition == JobDisposition::Pending).then(|| {
-                    entry.response_attempts = entry.response_attempts.saturating_add(1);
-                    ResponseAttemptGuard {
-                        inner: Arc::downgrade(&self.inner),
-                        id: id.clone(),
-                    }
-                });
-                return Ok(JobStart {
-                    id,
-                    is_new: false,
-                    _response_attempt: response_attempt,
-                });
-            }
-            state.request_jobs.remove(key);
+        if let Some(existing) = self.resume_request_locked(&mut state, request_key.as_deref())? {
+            return Ok(existing);
         }
         let active = state
             .jobs
@@ -2545,6 +2574,7 @@ impl JobManager {
                 runner: None,
                 completion: None,
                 task_result_ts: None,
+                request_receipt: None,
                 terminal_at: None,
                 stdout_path: stdout_path.clone(),
                 stderr_path: stderr_path.clone(),
@@ -2688,6 +2718,7 @@ impl JobManager {
                 runner: None,
                 completion: None,
                 task_result_ts: None,
+                request_receipt: None,
                 terminal_at: None,
                 stdout_path: stdout_path.clone(),
                 stderr_path: stderr_path.clone(),
@@ -4217,7 +4248,7 @@ impl JobManager {
             .jobs
             .get(id)
             .expect("job remains present after response disposition");
-        Ok(handoff_from_entry(&self.inner, entry, self.retention()))
+        Ok(handoff_from_entry(entry, self.retention()))
     }
 
     pub(crate) fn replay_handoff(&self, id: &str) -> JobResult<Option<JobHandoff>> {
@@ -4229,11 +4260,7 @@ impl JobManager {
         if entry.disposition == JobDisposition::Pending {
             return Ok(None);
         }
-        Ok(Some(handoff_from_entry(
-            &self.inner,
-            entry,
-            self.retention(),
-        )))
+        Ok(Some(handoff_from_entry(entry, self.retention())))
     }
 
     pub(crate) fn ensure_native_task(&self, id: &str) -> JobResult<()> {
@@ -4382,18 +4409,8 @@ impl JobManager {
             reserve_exposure_slot(&mut state, id)?;
             self.reserve_shared_exposure(id, shared_owned)?;
             self.expose_shared_job(id, shared_owned)?;
-            let entry = state
-                .jobs
-                .get_mut(id)
-                .expect("job validated before unknown-result publication");
-            entry.disposition = JobDisposition::Synchronous;
-            if !release_shared_task_owner(entry) {
-                entry.output_cleanup_pending = true;
-            }
-            entry.retention = RetentionClass::Ordinary;
-            entry.retention_anchor = Some(Instant::now());
-            entry.expiration_pending = false;
-            return Ok(entry.disposition);
+            commit_exposure(&mut state, id, JobDisposition::Synchronous)?;
+            return Ok(JobDisposition::Synchronous);
         }
         let entry = state
             .jobs
@@ -4409,6 +4426,51 @@ impl JobManager {
             let _ = consume_complete_job_output(entry);
         }
         Ok(entry.disposition)
+    }
+
+    pub(crate) fn bind_request_receipt(
+        &self,
+        id: &str,
+        key: &str,
+        operation: OperationId,
+        result: &mut CallToolResult,
+    ) -> JobResult<()> {
+        let mut state = self.inner.state.lock().expect("job manager lock");
+        if state.request_jobs.get(key).map(String::as_str) != Some(id) {
+            return Err(JobError::Unknown("Job request key retired".into()));
+        }
+        let entry = state
+            .available_mut(id)
+            .filter(|entry| entry.request_key.as_deref() == Some(key))
+            .ok_or_else(|| JobError::Unknown("Job request owner changed".into()))?;
+        let compatibility = entry.disposition == JobDisposition::Compatibility;
+        if !(compatibility || entry.disposition == JobDisposition::Synchronous)
+            || entry.shared_graph_authoritative != (operation == OperationId::Batch)
+        {
+            return Err(JobError::Internal(anyhow!(
+                "unexpected Job response disposition"
+            )));
+        }
+        if let Some(receipt) = &entry.request_receipt {
+            if receipt.operation != operation || receipt.handoff.is_some() != compatibility {
+                return Err(JobError::Unknown("Job response identity changed".into()));
+            }
+            if let Some(original) = &receipt.handoff {
+                result.clone_from(original);
+            } else {
+                aw_mcp_protocol::set_stored_receipt_timestamp(result, receipt.ts)
+                    .map_err(|error| JobError::Internal(anyhow!("{error:?}")))?;
+            }
+        } else {
+            let ts = crate::mcp::stored_receipt_ts(result)
+                .ok_or_else(|| JobError::Internal(anyhow!("missing Job receipt timestamp")))?;
+            entry.request_receipt = Some(RequestReceipt {
+                operation,
+                ts,
+                handoff: compatibility.then(|| Box::new(result.clone())),
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn owns_request_key(&self, request_key: &str) -> bool {
@@ -4476,6 +4538,7 @@ impl JobManager {
         let mut remove_hidden = false;
         if let Some(entry) = state.jobs.get_mut(&id) {
             entry.request_key = None;
+            entry.request_receipt = None;
             if entry.disposition.exposed()
                 || (entry.disposition == JobDisposition::Synchronous
                     && entry.status() == JobStatus::Unknown)
@@ -4529,6 +4592,7 @@ impl JobManager {
             .get_mut(&id)
             .expect("request mapping validated above");
         entry.request_key = None;
+        entry.request_receipt = None;
         entry.retention = RetentionClass::CleanupOnly;
         let _ = consume_complete_job_output(entry);
         let remove_hidden = entry.all_output_released() && entry.readers == 0;
@@ -4591,6 +4655,7 @@ impl JobManager {
             .get_mut(&id)
             .expect("request mapping validated above");
         entry.request_key = None;
+        entry.request_receipt = None;
         if !newly_exposed {
             // The handle already existed; retirement merely starts a fresh
             // user-visible retention window from the point transport replay
@@ -6608,10 +6673,16 @@ fn abandon_response_attempt(inner: &JobManagerInner, id: &str) {
 }
 
 fn commit_exposure(state: &mut JobState, id: &str, disposition: JobDisposition) -> JobResult<()> {
-    debug_assert!(matches!(
-        disposition,
-        JobDisposition::Compatibility | JobDisposition::NativeTask
-    ));
+    debug_assert!(
+        matches!(
+            disposition,
+            JobDisposition::Compatibility | JobDisposition::NativeTask
+        ) || (disposition == JobDisposition::Synchronous
+            && state
+                .jobs
+                .get(id)
+                .is_some_and(|entry| entry.status() == JobStatus::Unknown))
+    );
     let needs_sequence = state
         .jobs
         .get(id)
@@ -6635,7 +6706,7 @@ fn commit_exposure(state: &mut JobState, id: &str, disposition: JobDisposition) 
         entry.exposure_sequence = Some(sequence);
     }
     entry.disposition = disposition;
-    if disposition == JobDisposition::Compatibility && !release_shared_task_owner(entry) {
+    if !disposition.native_task() && !release_shared_task_owner(entry) {
         entry.output_cleanup_pending = true;
     }
     entry.retention = RetentionClass::Ordinary;
@@ -6644,16 +6715,16 @@ fn commit_exposure(state: &mut JobState, id: &str, disposition: JobDisposition) 
     Ok(())
 }
 
-fn handoff_from_entry(
-    inner: &JobManagerInner,
-    entry: &JobEntry,
-    retention: Duration,
-) -> JobHandoff {
+fn handoff_from_entry(entry: &JobEntry, retention: Duration) -> JobHandoff {
     match entry.disposition {
         JobDisposition::Synchronous => JobHandoff::Synchronous,
-        JobDisposition::Compatibility => {
-            JobHandoff::Compatibility(compatibility_receipt(inner, entry))
-        }
+        JobDisposition::Compatibility => JobHandoff::Compatibility(
+            entry
+                .request_receipt
+                .as_ref()
+                .and_then(|r| r.handoff.as_deref())
+                .cloned(),
+        ),
         JobDisposition::NativeTask => JobHandoff::NativeTask(task_from_entry(entry, retention)),
         JobDisposition::Pending => unreachable!("pending job has no committed response"),
     }
@@ -12282,7 +12353,8 @@ mod tests {
         let status: serde_json::Value =
             serde_json::from_str(&manager.status(&started.id).unwrap()).unwrap();
         assert_eq!(status["status"], "unknown");
-        assert!(manager.list(0, 64).contains(&started.id));
+        let page = manager.standalone_list_fitted(None, 20, |_| true).unwrap();
+        assert!(page.contains(&started.id), "{page}");
     }
 
     #[test]

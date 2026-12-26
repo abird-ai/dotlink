@@ -2090,7 +2090,8 @@ impl LocalMachine {
                     })?;
                 Ok(CallToolResponse::Complete(result))
             }
-            JobHandoff::Compatibility(_) => {
+            JobHandoff::Compatibility(Some(receipt)) => Ok(receipt.into()),
+            JobHandoff::Compatibility(None) => {
                 let (_, status) = self
                     .jobs
                     .standalone_status(id, None)
@@ -2101,62 +2102,56 @@ impl LocalMachine {
         }
     }
 
+    pub(super) fn bind_job_receipt(
+        &self,
+        id: &str,
+        key: Option<&str>,
+        operation: aw_tools::OperationId,
+        result: &mut CallToolResult,
+    ) -> Result<(), McpError> {
+        if let Some(key) = key {
+            self.stamp_cached_mcp_receipt(operation, result)?;
+            self.jobs
+                .bind_request_receipt(id, key, operation, result)
+                .map_err(crate::jobs::JobError::into_mcp)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn recover_job_request_result(
         &self,
         request_key: &str,
+        name: &str,
         result_budget: Option<usize>,
-    ) -> Result<Option<(Value, bool)>, McpError> {
+    ) -> Result<Option<(CallToolResponse, bool)>, McpError> {
         let Some(id) = self.jobs.request_job_id(request_key) else {
             return Ok(None);
         };
-        let handoff = match self
+        let operation = aw_tools::OperationId::from_model_name(name)
+            .filter(|op| *op == aw_tools::OperationId::Batch || crate::mcp::is_shell_tool(name))
+            .ok_or_else(|| McpError::invalid_params("not a Job constructor", None))?;
+        // handoff returns the committed disposition when one exists. A lost
+        // attempt before commitment may expose the same Job, never restart it.
+        let handoff = self
             .jobs
-            .replay_handoff(&id)
-            .map_err(crate::jobs::JobError::into_mcp)?
-        {
-            Some(handoff) => handoff,
-            None => self
-                .jobs
-                .handoff(&id, false, self.task_result_budget(result_budget))
-                .map_err(crate::jobs::JobError::into_mcp)?,
-        };
+            .handoff(&id, false, self.task_result_budget(result_budget))
+            .map_err(crate::jobs::JobError::into_mcp)?;
         let requires_owner = !matches!(handoff, JobHandoff::Synchronous);
-        let value = match handoff {
-            JobHandoff::Synchronous => {
-                let result = self
-                    .jobs
-                    .tool_result(&id, result_budget)
-                    .map_err(crate::jobs::JobError::into_mcp)?
-                    .ok_or_else(|| {
-                        McpError::internal_error(
-                            "recovered synchronous shell result no longer fits the request budget",
-                            None,
-                        )
-                    })?;
-                serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(
-                        format!("failed to serialize recovered shell result: {error}"),
-                        None,
-                    )
-                })?
-            }
-            JobHandoff::Compatibility(receipt) => {
-                serde_json::to_value(receipt).map_err(|error| {
-                    McpError::internal_error(
-                        format!("failed to serialize recovered job receipt: {error}"),
-                        None,
-                    )
-                })?
-            }
-            JobHandoff::NativeTask(task) => serde_json::to_value(CreateTaskResult::new(task))
-                .map_err(|error| {
-                    McpError::internal_error(
-                        format!("failed to serialize recovered task receipt: {error}"),
-                        None,
-                    )
-                })?,
+        let mut response = if operation == aw_tools::OperationId::Batch {
+            let limit = result_budget
+                .unwrap_or(self.config.max_output_bytes)
+                .min(self.config.max_output_bytes);
+            self.graph_response_from_handoff(&id, handoff, Some(limit))
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?
+                .into()
+        } else {
+            self.response_from_handoff(&id, handoff, result_budget)?
         };
-        Ok(Some((value, requires_owner)))
+        if let CallToolResponse::Complete(result) = &mut response {
+            self.bind_job_receipt(&id, Some(request_key), operation, result)?;
+        }
+        let response = self.decorate_and_fit_tool_response(name, response, result_budget)?;
+        Ok(Some((response, requires_owner)))
     }
 
     pub(crate) fn job_request_shell_guard_generation(&self, request_key: &str) -> Option<[u8; 32]> {
@@ -2461,99 +2456,55 @@ impl LocalMachine {
         // its requested timeout is long; a slow command keeps running after the
         // synchronous response window closes.
         let started = self
-            .start_shell_job(args, shell_tool, request_key, interactive)
+            .start_shell_job(args, shell_tool, request_key.clone(), interactive)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-
+        let id = &started.id;
+        let operation = shell_tool.operation();
+        let finish = |mut response: CallToolResponse| {
+            if let CallToolResponse::Complete(result) = &mut response {
+                self.bind_job_receipt(id, request_key.as_deref(), operation, result)?;
+            }
+            Ok(Some(response))
+        };
         if !started.is_new
             && let Some(handoff) = self
                 .jobs
-                .replay_handoff(&started.id)
+                .replay_handoff(id)
                 .map_err(crate::jobs::JobError::into_mcp)?
         {
-            return self
-                .response_from_handoff(&started.id, handoff, result_budget)
-                .map(Some);
+            return finish(self.response_from_handoff(id, handoff, result_budget)?);
         }
 
-        if background {
-            if let Some(result) = self
-                .await_shared_shell_owner(&started.id, result_budget)
-                .await?
-            {
-                return Ok(Some(CallToolResponse::Complete(result)));
-            }
-            let _ = self
-                .jobs
-                .expose_compatibility(&started.id)
-                .map_err(crate::jobs::JobError::into_mcp)?;
-            let (_, status) = self
-                .jobs
-                .standalone_status(&started.id, None)
-                .map_err(crate::jobs::JobError::into_mcp)?;
-            return Ok(Some(ok_text(status).into()));
-        }
-
-        let deadline = sync_budget_millis
-            .and_then(|millis| Instant::now().checked_add(Duration::from_millis(millis)));
-        let outcome = await_with_request_progress(
-            heartbeat,
-            deadline,
-            self.jobs.wait_until(&started.id, deadline),
-        )
-        .await
-        .map_err(crate::jobs::JobError::into_mcp)?;
-        match outcome {
-            JobWait::Terminal => {
-                if let Some(result) = self
+        if !background {
+            let deadline = sync_budget_millis
+                .and_then(|millis| Instant::now().checked_add(Duration::from_millis(millis)));
+            let outcome = await_with_request_progress(
+                heartbeat,
+                deadline,
+                self.jobs.wait_until(id, deadline),
+            )
+            .await
+            .map_err(crate::jobs::JobError::into_mcp)?;
+            // Reserve the visible marker and metadata before giving up paging.
+            if matches!(outcome, JobWait::Terminal)
+                && let Some(result) = self
                     .jobs
-                    .tool_result(&started.id, result_budget)
+                    .tool_result(id, result_budget)
                     .map_err(crate::jobs::JobError::into_mcp)?
-                {
-                    let disposition = self
-                        .jobs
-                        .mark_synchronous_result(&started.id)
-                        .map_err(crate::jobs::JobError::into_mcp)?;
-                    if disposition == JobDisposition::Synchronous {
-                        return Ok(Some(CallToolResponse::Complete(result)));
-                    }
-                    let handoff = self
-                        .jobs
-                        .replay_handoff(&started.id)
-                        .map_err(crate::jobs::JobError::into_mcp)?
-                        .ok_or_else(|| {
-                            McpError::internal_error(
-                                "shell response disposition was not committed",
-                                None,
-                            )
-                        })?;
-                    return self
-                        .response_from_handoff(&started.id, handoff, result_budget)
-                        .map(Some);
-                }
-                // Execution finished, but the ordinary result cannot fit this
-                // transport response. Expose the same terminal execution for
-                // compact status + paged stdout/stderr rather than failing after
-                // side effects have already happened.
-                if let Some(result) = self
-                    .await_shared_shell_owner(&started.id, result_budget)
-                    .await?
-                {
-                    return Ok(Some(CallToolResponse::Complete(result)));
-                }
-                self.handoff_shell_job(&started.id, native_tasks, result_budget)
-                    .map(Some)
-            }
-            JobWait::Pending => {
-                if let Some(result) = self
-                    .await_shared_shell_owner(&started.id, result_budget)
-                    .await?
-                {
-                    return Ok(Some(CallToolResponse::Complete(result)));
-                }
-                self.handoff_shell_job(&started.id, native_tasks, result_budget)
-                    .map(Some)
+                && super::jobs::result_fits(self, operation, &result, result_budget)
+                && self
+                    .jobs
+                    .mark_synchronous_result(id)
+                    .map_err(crate::jobs::JobError::into_mcp)?
+                    == JobDisposition::Synchronous
+            {
+                return finish(result.into());
             }
         }
+        if let Some(result) = self.await_shared_shell_owner(id, result_budget).await? {
+            return finish(result.into());
+        }
+        finish(self.handoff_shell_job(id, !background && native_tasks, result_budget)?)
     }
 
     pub(crate) fn start_shell_job(
@@ -4460,7 +4411,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let compat_id = match first {
+        let compat_id = match &first {
             CallToolResponse::Complete(result) => {
                 let value = serde_json::to_value(result).unwrap();
                 let text = value["content"][0]["text"].as_str().unwrap();
@@ -4468,7 +4419,8 @@ mod tests {
             }
             other => panic!("expected compatibility job receipt, got {other:?}"),
         };
-        // Redelivery of the same tunnel request must never launch a duplicate.
+        // The first handoff must not turn into a different receipt on settlement.
+        machine.jobs.wait_until(&compat_id, None).await.unwrap();
         let replay = machine
             .handle_shell_call_with(
                 &slow_request,
@@ -4481,15 +4433,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let replay_id = match replay {
-            CallToolResponse::Complete(result) => {
-                let value = serde_json::to_value(result).unwrap();
-                let text = value["content"][0]["text"].as_str().unwrap();
-                compact_job_id(text).to_owned()
-            }
-            other => panic!("expected replayed compatibility receipt, got {other:?}"),
+        let (CallToolResponse::Complete(first), CallToolResponse::Complete(replay)) =
+            (first, replay)
+        else {
+            panic!("compatibility replay must stay complete");
         };
-        assert_eq!(replay_id, compat_id);
+        assert_eq!(first, replay);
 
         // Tasks-capable clients expose the same durable execution through MCP
         // Tasks when it outlives the synchronous response window.
@@ -4978,6 +4927,43 @@ mod tests {
         .unwrap();
         assert_eq!(page["stored_bytes"], 4096);
         assert_eq!(page["data"].as_str().unwrap().len(), 4096);
+
+        // Raw completion fits exactly, but its timestamp and marker do not.
+        let raw = machine.jobs.tool_result(job_id, None).unwrap().unwrap();
+        let budget = crate::mcp::serialized_json_len(&raw).unwrap();
+        let response = machine
+            .handle_shell_call_with(
+                &request,
+                Some(2_000),
+                false,
+                Some("receipt-boundary".into()),
+                Some(budget),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let CallToolResponse::Complete(result) = response else {
+            panic!("expected a pageable Job at the receipt boundary");
+        };
+        let id = compact_job_id(&result.content[0].as_text().unwrap().text);
+        assert_eq!(
+            machine.jobs.request_job_id("receipt-boundary").as_deref(),
+            Some(id)
+        );
+        assert!(
+            machine
+                .jobs
+                .tool_result(id, Some(budget))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            machine
+                .exact_decorated_result_len(aw_tools::OperationId::Bash, result)
+                .unwrap()
+                <= budget
+        );
     }
 
     #[cfg(unix)]

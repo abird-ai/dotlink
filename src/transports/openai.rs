@@ -400,6 +400,33 @@ impl EmbeddedMcp {
         }
     }
 
+    fn recovered_job_result(&self, request: &Value, key: &str) -> Result<Option<(Value, bool)>> {
+        let name = tool_call_name(request)
+            .ok_or_else(|| anyhow!("missing Job constructor in replay request"))?;
+        let Some((response, requires_job_owner)) = self
+            .machine
+            .recover_job_request_result(
+                key,
+                name,
+                Some(crate::limits::OPENAI_TUNNEL_TOOL_RESULT_BYTES),
+            )
+            .map_err(|error| anyhow!(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        // Direct recovery bypasses rmcp's stateless ServerHandler. Apply its
+        // complete-result compatibility rule to the original request version.
+        let mut result = rmcp::model::ServerResult::from(response);
+        if !request
+            .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28.as_str())
+        {
+            result.strip_result_type_for_legacy_peer();
+        }
+        Ok(Some((serde_json::to_value(result)?, requires_job_owner)))
+    }
+
     // A convenience collector for tests; the runtime uses dispatch_stream
     // below to forward progress as it is emitted, not after the tool returns.
     #[cfg(test)]
@@ -2460,7 +2487,11 @@ impl TunnelClient {
             anyhow!("embedded MCP response ended without a terminal JSON-RPC message")
         })?;
         let delivery_state = mcp.machine.job_request_delivery_state(replay.request_key);
-        let response_is_error = terminal.get("error").is_some();
+        // A Batch handler can report a failed response attempt as an MCP
+        // tool error. It cannot acknowledge an already-admitted Graph.
+        let response_is_error = terminal.get("error").is_some()
+            || (tool_call_name(replay.jsonrpc) == Some("batch")
+                && terminal.pointer("/result/isError").and_then(Value::as_bool) == Some(true));
         let (finalize_job_delivery, requires_job_owner, recoverable_shell) =
             match (delivery_state, response_is_error) {
                 (Some(crate::jobs::RequestDeliveryState::Pending), _) | (Some(_), true) => {
@@ -2502,13 +2533,8 @@ impl TunnelClient {
         mcp: &EmbeddedMcp,
         replay: &ReplayRequestContext<'_>,
     ) -> Result<Option<ReplayTerminal>> {
-        let Some((result, requires_job_owner)) = mcp
-            .machine
-            .recover_job_request_result(
-                replay.request_key,
-                Some(crate::limits::OPENAI_TUNNEL_TOOL_RESULT_BYTES),
-            )
-            .map_err(|error| anyhow!(error.to_string()))?
+        let Some((result, requires_job_owner)) =
+            mcp.recovered_job_result(replay.jsonrpc, replay.request_key)?
         else {
             return Ok(None);
         };
@@ -3356,7 +3382,12 @@ fn annotate_response_context(
     let name = jsonrpc.pointer("/params/name").and_then(Value::as_str);
     let shell = tools_call && name.is_some_and(crate::mcp::is_shell_tool);
     let waits_on_job = tools_call && matches!(name, Some("jobs_get" | "jobs_read"));
-    let durable_shell = shell || (tools_call && name == Some("batch"));
+    let batch = tools_call && name == Some("batch");
+    let foreground_batch = batch
+        && jsonrpc
+            .pointer("/params/arguments/background")
+            .and_then(Value::as_bool)
+            != Some(true);
     // Missing and null metadata are both valid MCP representations. Normalize
     // either to an object before adding authenticated transport constraints.
     let Some(params) = jsonrpc.get_mut("params").and_then(Value::as_object_mut) else {
@@ -3383,13 +3414,13 @@ fn annotate_response_context(
     if !tools_call {
         return Ok(None);
     }
-    if durable_shell {
+    if shell || batch {
         meta.insert(
             crate::mcp::REQUEST_KEY_META_KEY.to_owned(),
             Value::String(request_key.to_owned()),
         );
     }
-    if !shell && !waits_on_job {
+    if !shell && !foreground_batch && !waits_on_job {
         return Ok(None);
     }
     let budget = window
@@ -3852,8 +3883,11 @@ mod tests {
             Ok(Some(15))
         );
         let headers = BTreeMap::new();
+        let mut original = None;
         for _ in 0..2 {
             let response = mcp.dispatch(&headers, &call).await.unwrap();
+            let result = &response.messages.last().unwrap()["result"];
+            assert_eq!(original.get_or_insert_with(|| result.clone()), result);
             assert_eq!(response.status, 200, "{response:?}");
             let text = response.messages[0]["result"]["content"][0]["text"]
                 .as_str()
@@ -4174,8 +4208,7 @@ mod tests {
         )
         .unwrap();
 
-        // Execute normally but intentionally discard the first embedded response,
-        // modeling a post-execution response collection/streaming failure.
+        // Lose the first response before posting. Recovery must preserve its receipt.
         let first = mcp.dispatch(&BTreeMap::new(), &jsonrpc).await.unwrap();
         assert_eq!(first.status, 200);
         assert!(mcp.machine.has_job_request_delivery(request_key));
@@ -4214,6 +4247,15 @@ mod tests {
             .unwrap()
             .expect("durable shell response should be recoverable");
         assert!(recovered.finalize_job_delivery);
+        let original = &first.messages.last().unwrap()["result"];
+        let ts = original["_meta"]["io.abird/receipt"]["ts"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(original.to_string().matches(&format!("ts={ts}")).count(), 1);
+        assert_eq!(
+            &recovered.response.resp_json.as_ref().unwrap()["result"],
+            original
+        );
         let body = serialize_tunnel_response(&recovered.response).unwrap();
         assert!(
             client
@@ -4807,50 +4849,73 @@ mod tests {
     async fn hosted_batch_wire_carries_scoped_receipt_timestamp() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        std::fs::write(root.join("receipt.txt"), "hosted-receipt").unwrap();
-        let machine = crate::mcp::test_machine(root);
+        std::fs::create_dir(root.join("inputs")).unwrap();
+        std::fs::write(root.join("inputs/receipt.txt"), "hosted-receipt").unwrap();
+        let machine = crate::mcp::test_machine(root.clone());
         let mcp = EmbeddedMcp::new(machine, CancellationToken::new());
         let transport_token = mcp.machine.transport_context_token().to_owned();
-        let mut command = json!({
-            "jsonrpc":"2.0",
-            "id":1,
-            "method":"tools/call",
-            "params":{
-                "name":"batch",
-                "arguments":{
-                    "ops":[["read",{"path":"receipt.txt","numbered":false}]],
-                    "background":true
-                }
-            }
-        });
-        assert_eq!(
-            annotate_response_context(
-                &mut command,
-                Duration::from_secs(90),
-                crate::limits::OPENAI_TUNNEL_DELIVERY_RESERVE,
-                "receipt-wire-request",
-                &transport_token,
+        let headers = BTreeMap::from([
+            (
+                "mcp-protocol-version".to_owned(),
+                vec!["2026-07-28".to_owned()],
             ),
-            Ok(None)
-        );
-        let response = mcp.dispatch(&BTreeMap::new(), &command).await.unwrap();
-        assert_eq!(response.status, 200);
-        let message = response.messages.into_iter().next().expect("MCP response");
-        assert_ne!(message["result"]["isError"], true, "{message}");
-        let ts = message["result"]["_meta"]["io.abird/receipt"]["ts"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("missing hosted receipt timestamp: {message}"));
-        let marker = format!("ts={ts}");
-        assert!(
-            message["result"]["content"]
-                .as_array()
-                .is_some_and(|content| content.iter().any(|block| {
-                    block["text"]
-                        .as_str()
-                        .is_some_and(|text| text.lines().any(|line| line.trim() == marker))
-                })),
-            "missing hosted visible receipt timestamp {marker}: {message}"
-        );
+            ("mcp-method".to_owned(), vec!["tools/call".to_owned()]),
+            ("mcp-name".to_owned(), vec!["batch".to_owned()]),
+        ]);
+        for (key, background) in [("wire-background", true), ("wire-inline", false)] {
+            let mut command = json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{
+                    "name":"batch",
+                    "_meta":{
+                        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientInfo":{"name":"batch-test","version":"1"},
+                        "io.modelcontextprotocol/clientCapabilities":{}
+                    },
+                    "arguments":{
+                        "ops":[["read",{"path":"inputs/receipt.txt","numbered":false}]],
+                        "background":background
+                    }
+                }
+            });
+            assert_eq!(
+                annotate_response_context(
+                    &mut command,
+                    Duration::from_secs(90),
+                    crate::limits::OPENAI_TUNNEL_DELIVERY_RESERVE,
+                    key,
+                    &transport_token,
+                ),
+                Ok((!background).then_some(85))
+            );
+            let response = mcp.dispatch(&headers, &command).await.unwrap();
+            assert_eq!(response.status, 200, "{response:?}");
+            let message = response.messages.last().unwrap();
+            let original = &message["result"];
+            assert_eq!(original["resultType"], "complete", "{message}");
+            assert_ne!(original["isError"], true, "{message}");
+            let ts = original["_meta"]["io.abird/receipt"]["ts"]
+                .as_u64()
+                .unwrap();
+            let text = original["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text.starts_with("j:"), background, "{text}");
+            if !background {
+                assert!(text.contains("hosted-receipt"), "{text}");
+            }
+            assert_eq!(original.to_string().matches(&format!("ts={ts}")).count(), 1);
+            let (recovered, durable) = mcp.recovered_job_result(&command, key).unwrap().unwrap();
+            assert_eq!(durable, background);
+            assert_eq!(&recovered, original);
+            if !background {
+                // Fresh Graph preparation can no longer resolve the parent.
+                std::fs::rename(root.join("inputs"), root.join("old-inputs")).unwrap();
+                std::fs::write(root.join("inputs"), "not a directory").unwrap();
+            }
+            let repeat = mcp.dispatch(&headers, &command).await.unwrap();
+            assert_eq!(&repeat.messages.last().unwrap()["result"], original);
+            mcp.machine.acknowledge_job_request_delivery(key);
+            assert!(mcp.recovered_job_result(&command, key).unwrap().is_none());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -8469,6 +8534,22 @@ name"
             Some("job-request".to_owned())
         );
         assert_eq!(sync_meta(&background_batch), None);
+        let mut foreground = background_batch;
+        foreground["params"]["arguments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("background");
+        assert_eq!(
+            annotate_response_context(
+                &mut foreground,
+                Duration::from_secs(12),
+                reserve,
+                "job-request",
+                "token"
+            ),
+            Ok(Some(7))
+        );
+        assert_eq!(sync_meta(&foreground), Some(7_000));
 
         // Finite Job long polls need a bounded, authenticated response wait
         // even though they are not constructors and never acquire a replay key.
