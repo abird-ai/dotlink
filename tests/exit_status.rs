@@ -190,6 +190,15 @@ fn v12_rejects_misspelled_nested_oauth_authority() {
 
 #[test]
 fn permission_environment_changes_tool_inspection_without_credentials() {
+    fn shells(stdout: &[u8]) -> Vec<&str> {
+        std::str::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("• ")?.split_whitespace().next())
+            .filter(|name| matches!(*name, "bash" | "pwsh" | "powershell"))
+            .collect()
+    }
+
     let home = tempfile::tempdir().unwrap();
     let config =
         r#"{"version":12,"transports":{"openai":false},"permissions":{"default_allow":true}}"#;
@@ -199,15 +208,39 @@ fn permission_environment_changes_tool_inspection_without_credentials() {
         .output()
         .unwrap();
     assert!(baseline.status.success(), "{baseline:?}");
-    assert!(!String::from_utf8_lossy(&baseline.stdout).contains("• bash"));
+    assert!(shells(&baseline.stdout).is_empty());
 
     let env = dotlink(home.path(), config)
         .arg("--list-tools")
         .env("DOTLINK_ALLOW_SHELL", "1")
         .output()
         .unwrap();
-    assert!(env.status.success(), "{env:?}");
-    assert!(String::from_utf8_lossy(&env.stdout).contains("• bash"));
+    if cfg!(target_os = "linux") {
+        assert!(env.status.success(), "{env:?}");
+        assert_eq!(shells(&env.stdout), ["bash"]);
+    } else {
+        assert_eq!(env.status.code(), Some(1), "{env:?}");
+        assert!(
+            String::from_utf8_lossy(&env.stderr)
+                .contains("sandboxed shell execution is unavailable on this OS")
+        );
+    }
+
+    // Inspection only: no shell, listener or runtime starts.
+    let direct = dotlink(home.path(), config)
+        .args(["--list-tools", "--unrestricted"])
+        .env_remove("DOTLINK_ALLOW_SHELL")
+        .output()
+        .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    if cfg!(windows) {
+        assert!(matches!(
+            shells(&direct.stdout).as_slice(),
+            ["pwsh" | "powershell"]
+        ));
+    } else {
+        assert_eq!(shells(&direct.stdout), ["bash"]);
+    }
 }
 
 #[test]

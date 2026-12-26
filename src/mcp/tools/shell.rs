@@ -4321,11 +4321,11 @@ mod tests {
 
     #[test]
     fn output_limits_are_client_controlled_under_a_policy_ceiling() {
-        let Some(bash) = resolve_executable("bash") else {
-            return;
-        };
         let temp = tempfile::tempdir().unwrap();
-        let machine = direct_shell_machine(temp.path().canonicalize().unwrap(), bash, 1_048_576);
+        let machine = crate::mcp::tools::test_support::test_machine_with(
+            temp.path().canonicalize().unwrap(),
+            |config| config.max_output_bytes = 1_048_576,
+        );
         // Omitted -> 256 KiB product default, not the full profile ceiling.
         assert_eq!(machine.shell_runtime().output_limit(None), 256 * 1024);
         // Caller lowers it freely.
@@ -5454,6 +5454,29 @@ mod tests {
         );
     }
 
+    // Ensure the child actually ran before the parent exits; the Job timeout
+    // also bounds the readiness check. Both paths use a fresh writable cwd.
+    #[cfg(unix)]
+    const DELAYED_WRITE: &str = r#"
+        (printf ready > ready && sleep 2 && printf late > late) &
+        until test -s ready; do kill -0 "$!" || exit 1; done
+        printf done
+    "#;
+
+    #[cfg(unix)]
+    async fn assert_descendant_stopped(root: &Path) {
+        assert_eq!(std::fs::read(root.join("ready")).unwrap(), b"ready");
+        let late = root.join("late");
+        assert!(
+            !late.try_exists().unwrap(),
+            "descendant wrote before return"
+        );
+        // Check after the scheduled write, not partway through its delay.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!late.try_exists().unwrap(), "descendant wrote after return");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn waited_shell_exit_immediately_ends_managed_background_descendants() {
         let Some(bash) = resolve_executable("bash") else {
@@ -5461,12 +5484,11 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let marker = root.join("descendant-must-not-run");
-        let machine = direct_shell_machine(root, bash, 16 * 1024);
+        let machine = direct_shell_machine(root.clone(), bash, 16 * 1024);
         let id = machine
             .start_shell_job(
                 ShellArgs {
-                    command: format!("(sleep 2; touch '{}') & printf done", marker.display()),
+                    command: DELAYED_WRITE.to_owned(),
                     dir: ".".to_owned(),
                     stdin: None,
                     timeout_secs: Some(1),
@@ -5481,22 +5503,21 @@ mod tests {
             .id;
 
         let started_wait = Instant::now();
-        let status = loop {
-            let status: Value = serde_json::from_str(&machine.jobs.status(&id).unwrap()).unwrap();
-            if status["status"] != "working" {
-                break status;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        let deadline = started_wait + Duration::from_millis(900);
+        assert!(
+            matches!(
+                machine.jobs.wait_until(&id, Some(deadline)).await.unwrap(),
+                JobWait::Terminal
+            ),
+            "managed descendants must not hold completion to the 1s execution deadline"
+        );
+        let status: Value = serde_json::from_str(&machine.jobs.status(&id).unwrap()).unwrap();
         assert_eq!(status["status"], "completed", "{status}");
         assert_eq!(status["exit_code"], 0, "{status}");
         assert_eq!(status["success"], false, "{status}");
         assert_eq!(status["tree"], "leftovers", "{status}");
         assert!(status["error"].is_null(), "{status}");
-        assert!(
-            started_wait.elapsed() < Duration::from_millis(900),
-            "managed descendants must not hold completion to the 1s execution deadline"
-        );
+        assert!(Instant::now() < deadline, "late completion: {status}");
         assert_eq!(status["stdout"]["stored_bytes"], 4, "{status}");
         let partial = machine
             .jobs
@@ -5510,11 +5531,7 @@ mod tests {
             )
             .unwrap();
         assert!(partial.contains("done"), "{partial}");
-        tokio::time::sleep(Duration::from_millis(1300)).await;
-        assert!(
-            !marker.exists(),
-            "managed descendant must be terminated when the waited shell exits"
-        );
+        assert_descendant_stopped(&root).await;
         machine.jobs.shutdown().await.unwrap();
     }
 
@@ -5981,18 +5998,43 @@ mod tests {
         );
     }
 
+    /// Exercise the same interpreter, launcher and guard selection as startup.
+    #[cfg(target_os = "linux")]
+    fn sandbox_smoke_config(root: &Path) -> MachineConfig {
+        MachineConfig {
+            access: AccessSpec {
+                base_dir: root.to_owned(),
+                read_roots: vec![root.to_owned()],
+                write_roots: Vec::new(),
+                deny_read_roots: Vec::new(),
+                deny_write_roots: Vec::new(),
+                unrestricted_fs: false,
+            },
+            mounts: Vec::new(),
+            host_shell: crate::host_services::HostShell::default(),
+            log: LogConfig::default(),
+            serialize: false,
+            allow_shell: true,
+            sandbox_shell: true,
+            allow_network: false,
+            max_shell_timeout_secs: 10,
+            max_output_bytes: 16 * 1024,
+            max_read_bytes: 4096,
+            max_write_bytes: 4096,
+            task_result_budget: None,
+            sync_hold: None,
+            job_retention_secs: crate::limits::DEFAULT_JOB_RETENTION_SECS,
+            job_spool_bytes: crate::limits::DEFAULT_JOB_SPOOL_BYTES,
+            protected_paths: Vec::new(),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn anchored_private_directory_stays_hidden_while_broad_home_remains_writable() {
         if std::env::var_os("DOTLINK_TEST_BWRAP").is_none() {
             return;
         }
-        let Some(bash) = resolve_executable("bash") else {
-            return;
-        };
-        let Some(bwrap) = resolve_executable("bwrap") else {
-            return;
-        };
 
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
@@ -6004,23 +6046,19 @@ mod tests {
         std::fs::create_dir_all(&protected).unwrap();
         std::fs::write(&runtime_key, b"TOP-SECRET\n").unwrap();
 
-        let mut machine = sandbox_machine(&home, Vec::new());
-        machine.launchers = PreparedLaunchers::for_test(Some(bash.clone()), Some(bwrap));
-        machine.config.protected_paths = vec![protected.clone(), runtime_key.clone()];
-        let script = format!(
-            "set +e; printf safe > '{}'; \
-             mv '{}' '{}-moved' >/dev/null 2>&1; echo abird_rc=$?; \
-             mv '{}' '{}-moved' >/dev/null 2>&1; echo config_rc=$?; \
-             cat '{}' 2>/dev/null; echo secret_rc=$?",
-            safe.display(),
-            abird.display(),
-            abird.display(),
-            config.display(),
-            config.display(),
-            runtime_key.display(),
-        );
+        let mut cfg = sandbox_smoke_config(&home);
+        cfg.access.write_roots.push(home.clone());
+        cfg.protected_paths = vec![protected, runtime_key];
+        let machine = LocalMachine::new(cfg).await.unwrap();
+        let script = r#"
+            printf safe > .config/abird/safe.txt
+            mv .config/abird .config/abird-moved 2>/dev/null; echo abird_rc=$?
+            mv .config .config-moved 2>/dev/null; echo config_rc=$?
+            cat .config/abird/dotlink/runtime.key 2>/dev/null; echo secret_rc=$?
+        "#;
         let mut command = machine
-            .bubblewrap_command(&bash, &home, &script)
+            .shell_runtime()
+            .bubblewrap_command(machine.launchers.shell.as_ref().unwrap(), &home, script)
             .expect("anchored broad-home sandbox should build");
         let output = command.output().await.unwrap();
         assert!(
@@ -7018,13 +7056,6 @@ mod tests {
             return;
         }
 
-        let Some(bwrap) = resolve_executable("bwrap") else {
-            panic!("DOTLINK_TEST_BWRAP requested but bwrap is not installed");
-        };
-        let Some(bash) = resolve_executable("bash") else {
-            panic!("DOTLINK_TEST_BWRAP requested but bash is not installed");
-        };
-
         let project = tempfile::tempdir().unwrap();
         let caches = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
@@ -7034,47 +7065,9 @@ mod tests {
         std::fs::create_dir(&read_write).unwrap();
         std::fs::write(read_only.join("cached.txt"), b"cached").unwrap();
 
-        let machine = LocalMachine::new(MachineConfig {
-            access: AccessSpec {
-                base_dir: root.clone(),
-                read_roots: vec![root],
-                write_roots: Vec::new(),
-                deny_read_roots: Vec::new(),
-                deny_write_roots: Vec::new(),
-                unrestricted_fs: false,
-            },
-            mounts: cargo_mounts(read_only.clone(), read_write.clone()),
-            #[cfg(target_os = "linux")]
-            host_shell: crate::host_services::HostShell::default(),
-            log: LogConfig::default(),
-            serialize: false,
-            allow_shell: true,
-            sandbox_shell: true,
-            allow_network: false,
-            max_shell_timeout_secs: 10,
-            max_output_bytes: 16 * 1024,
-            max_read_bytes: 4096,
-            max_write_bytes: 4096,
-
-            task_result_budget: None,
-            sync_hold: None,
-            job_retention_secs: crate::limits::DEFAULT_JOB_RETENTION_SECS,
-
-            job_spool_bytes: crate::limits::DEFAULT_JOB_SPOOL_BYTES,
-            protected_paths: Vec::new(),
-        })
-        .await
-        .unwrap();
-
-        // Use the executable paths resolved by LocalMachine::new.
-        assert_eq!(
-            machine.launchers.shell.as_ref().map(|value| value.path()),
-            Some(bash.as_path())
-        );
-        assert_eq!(
-            machine.launchers.bwrap.as_ref().map(|value| value.path()),
-            Some(bwrap.as_path())
-        );
+        let mut cfg = sandbox_smoke_config(&root);
+        cfg.mounts = cargo_mounts(read_only.clone(), read_write.clone());
+        let machine = LocalMachine::new(cfg).await.unwrap();
 
         let result = machine
             .execute_shell(
@@ -7113,7 +7106,6 @@ mod tests {
         if std::env::var_os("DOTLINK_TEST_BWRAP").is_none() {
             return;
         }
-        let bash = resolve_executable("bash").expect("bash required for sandbox test");
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("granted");
         let outside = temp.path().join("outside");
@@ -7121,39 +7113,16 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(root.join("marker"), "allowed").unwrap();
         std::fs::write(outside.join("marker"), "not-allowed").unwrap();
-        let machine = LocalMachine::new(MachineConfig {
-            access: AccessSpec {
-                base_dir: root.clone(),
-                read_roots: vec![root.clone()],
-                write_roots: Vec::new(),
-                deny_read_roots: Vec::new(),
-                deny_write_roots: Vec::new(),
-                unrestricted_fs: false,
-            },
-            mounts: Vec::new(),
-            #[cfg(target_os = "linux")]
-            host_shell: crate::host_services::HostShell::default(),
-            log: LogConfig::default(),
-            serialize: false,
-            allow_shell: true,
-            sandbox_shell: true,
-            allow_network: false,
-            max_shell_timeout_secs: 5,
-            max_output_bytes: 4096,
-            max_read_bytes: 4096,
-            max_write_bytes: 4096,
-
-            task_result_budget: None,
-            sync_hold: None,
-            job_retention_secs: crate::limits::DEFAULT_JOB_RETENTION_SECS,
-
-            job_spool_bytes: crate::limits::DEFAULT_JOB_SPOOL_BYTES,
-            protected_paths: Vec::new(),
-        })
-        .await
-        .unwrap();
+        let machine = LocalMachine::new(sandbox_smoke_config(&root))
+            .await
+            .unwrap();
         let mut command = machine
-            .bubblewrap_command(&bash, &root, "cat marker")
+            .shell_runtime()
+            .bubblewrap_command(
+                machine.launchers.shell.as_ref().unwrap(),
+                &root,
+                "cat marker",
+            )
             .unwrap();
         std::fs::rename(&root, temp.path().join("moved")).unwrap();
         symlink(&outside, &root).unwrap();
@@ -8089,13 +8058,6 @@ mod tests {
             return;
         }
 
-        let Some(bwrap) = resolve_executable("bwrap") else {
-            panic!("DOTLINK_TEST_BWRAP requested but bwrap is not installed");
-        };
-        let Some(bash) = resolve_executable("bash") else {
-            panic!("DOTLINK_TEST_BWRAP requested but bash is not installed");
-        };
-
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let writable = root.join("writable");
@@ -8107,58 +8069,13 @@ mod tests {
         std::fs::write(readable.join("visible.txt"), b"visible").unwrap();
         std::fs::write(denied.join("secret.txt"), b"secret").unwrap();
 
-        let machine = LocalMachine {
-            shared_fs: crate::mcp::shared_fs::prepare_root_for_test(&root).unwrap(),
-            config: RuntimeConfig {
-                access: AccessPolicy::from_spec(AccessSpec {
-                    base_dir: root.clone(),
-                    // Denied content is outside both mounted grants, so
-                    // external host rename/recreation cannot expose it.
-                    read_roots: vec![readable.clone(), writable.clone()],
-                    write_roots: vec![writable.clone()],
-                    deny_read_roots: vec![denied.clone()],
-                    deny_write_roots: vec![denied],
-                    unrestricted_fs: false,
-                })
-                .unwrap(),
-                #[cfg(target_os = "linux")]
-                mounts: Default::default(),
-                #[cfg(target_os = "linux")]
-                host_shell: crate::host_services::HostShell::default(),
-                log: LogConfig::default(),
-                allow_shell: true,
-                sandbox_shell: true,
-                allow_network: false,
-                max_shell_timeout_secs: 10,
-                max_output_bytes: 16 * 1024,
-                max_read_bytes: 4096,
-                max_write_bytes: 4096,
-                shared_caps: crate::mcp::tools::shared_native::caps(4096, 4096).unwrap(),
-                task_result_budget: None,
-                surface_policy: crate::limits::RuntimeSurfacePolicy::default(),
-                protected_paths: Vec::new(),
-            },
-            launchers: PreparedLaunchers::for_test(Some(bash), Some(bwrap)),
-
-            jobs: crate::jobs::JobManager::new(std::time::Duration::from_secs(
-                crate::limits::DEFAULT_JOB_RETENTION_SECS,
-            ))
-            .unwrap(),
-            operation_gate: Arc::new(RwLock::new(())),
-            transport_context_token: TransportContextToken::from("test-transport-context"),
-            router: std::sync::OnceLock::new(),
-            serialize: false,
-            #[cfg(target_os = "linux")]
-            secure_fs: Arc::new(
-                crate::secure_fs::SecureFs::new(
-                    &[readable.clone(), writable.clone()],
-                    std::slice::from_ref(&writable),
-                )
-                .unwrap(),
-            ),
-        }
-        .bind_test_execution_policy()
-        .unwrap();
+        let mut cfg = sandbox_smoke_config(&root);
+        // Denied content stays outside both mounted grants.
+        cfg.access.read_roots = vec![readable.clone(), writable.clone()];
+        cfg.access.write_roots = vec![writable.clone()];
+        cfg.access.deny_read_roots = vec![denied.clone()];
+        cfg.access.deny_write_roots = vec![denied];
+        let machine = LocalMachine::new(cfg).await.unwrap();
 
         let result = machine
             .execute_shell(
@@ -8191,11 +8108,10 @@ mod tests {
         assert!(writable.join("works").exists());
         assert!(!readable.join("should-not-work").exists());
 
-        let late = writable.join("late");
         let background = machine
             .execute_shell(
                 ShellArgs {
-                    command: "(sleep 2; touch late) >/dev/null 2>&1 &".to_owned(),
+                    command: DELAYED_WRITE.to_owned(),
                     dir: "writable".to_owned(),
                     stdin: None,
                     timeout_secs: Some(10),
@@ -8213,13 +8129,7 @@ mod tests {
             "background sandbox smoke failed: {serialized}"
         );
 
-        if !late.exists() {
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            assert!(
-                !late.exists(),
-                "sandbox descendant mutated a host mount after the shell tool returned"
-            );
-        }
+        assert_descendant_stopped(&writable).await;
     }
 
     /// A configured deny whose parent is visible through a host bind must be
