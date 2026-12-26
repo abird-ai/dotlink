@@ -31,6 +31,20 @@ DOTLINK_INSTALL_DIR
 
 Default Unix install path: `~/.local/bin`.
 
+### Native installer check
+
+On a matching host with Python 3.11+ (and `pwsh` on Windows), run
+`python scripts/test-native-install.py BUNDLE` against a trusted
+`release-all` directory. It serves just the native asset and checksum
+over loopback. The stock installer must install the expected bytes in a
+temporary directory, report the exact version, skip a reinstall and reject
+a bad checksum without replacing the executable.
+
+A manual **Build binaries** dispatch on a branch runs this check on Windows
+x64 and macOS ARM64 using that run’s artifacts. It does not change release
+prerequisites. Do not dispatch on a release tag for a test: the existing
+tag path can publish.
+
 ## Stable release assets
 
 ```text

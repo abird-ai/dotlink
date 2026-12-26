@@ -1,10 +1,7 @@
 # dotlink-handoff-2026-10-01 — checklist
 
 Plan `DL-060`. Implementation is complete; the open items below are operational,
-external, or optional maintenance work. Rules and glyphs: `../TODO-SPEC.md`.
-
-Agent scratch lives in `.agents/runs/dotlink-handoff-2026-10-01-<agent>/TODO.md`
-and is appended here in one atomic write when finished.
+external, or optional maintenance work. [Planning rules](../README.md#todo-spec).
 
 ## Operational (owner or external action required)
 
@@ -15,9 +12,20 @@ and is appended here in one atomic write when finished.
 
 ## Hardening (in repository, optional)
 
-- [ ] **DL-065** Native Windows CI runtime smoke (`dotlink.exe --version`, PowerShell installer) — keep the Nix build graph authoritative — since `v0.9.0`
-- [ ] **DL-066** Native macOS ARM64 runtime smoke — since `v0.9.0`
+- [!] **DL-065** Run the Windows x64 installer check against the Nix artifact on Windows.
+- [!] **DL-066** Run the macOS ARM64 installer check against the Nix artifact on Apple Silicon.
 - [ ] **DL-067** Release signatures, SBOM, provenance, and notarization on top of the reproducible Nix + checksum flow — since `v0.9.0`
+
+### Native installer verification
+
+- [x] Added a manual-dispatch job consuming the same run's `dotlink-binaries`
+      artifact. [Probe and limits](../../docs/release-install.md#native-installer-check).
+      No change to release triggers, prerequisites or toolchains.
+- [x] Linux x86_64: `actionlint` and `python3 -B scripts/test-native-install.py BUNDLE`
+      passed. Used the local v0.14.3 debug executable and a disposable
+      sidecar, not a release build. Verified install, exact version, no-op
+      reinstall and checksum refusal without replacement. No hosted job,
+      native Windows/PowerShell or macOS execution.
 
 ## Structural (optional, maintenance only)
 
