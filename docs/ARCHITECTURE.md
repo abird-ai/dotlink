@@ -23,7 +23,7 @@ dotlink is one Tokio process with a transport-neutral MCP core.
                                          +-- optional ngrok
 ~~~
 
-LocalMachine, its access policy and the dynamic tool router live in `src/mcp.rs`; the tools themselves live one family per module under `src/mcp/tools/` (see [Tool layout](#tool-layout)).
+LocalMachine, its access policy and the dynamic tool router live in `src/mcp.rs`; the MCP tool adapters live under `src/mcp/tools/` (see [Tool layout](#tool-layout)).
 
 Transport code is isolated under:
 
@@ -102,100 +102,27 @@ preview from operations rather than a redundant target list.
 
 ## Shared mutation lifecycle
 
-`mcp::tools::mutation` is the common boundary for bounded multi-file work.
-`edit` and `patch` retain their respective text/patch grammars, but share one
-64 MiB `PlanBudget` for live source and working bytes, one bounded
-`MutationReceipt`, and one `stage_and_commit` engine with typed verified
-updates versus create-only targets. Strict commits stage every file first;
-`patch` best-effort records per-file staging/commit failures. The latter is
-not a transaction, and commit errors explicitly identify partial results.
+`src/mcp/tools/shared_native.rs` adapts the selected `aw-tools` requests
+and limits to the same prepared filesystem capabilities for direct calls
+and eligible Graph nodes. The shared layer owns planning, staging and
+bounded receipts. Strict multi-file preparation precedes publication;
+individual commits are not a transaction across files. A partial or
+unknown result needs inspection, not an automatic retry.
 
-The receipt budget is verified before the first stage; large success lists are
-trimmed with exact omitted counts, and dynamically generated best-effort
-failures use the same bounded builder. `bedit` shares the planning ledger and
-precommits its result envelope, while `write` and `bwrite` precompute bounded
-success text. The lower-level `largest_fitting_prefix` serves `ls`, `grep`, and
-multi-file receipts, rather than maintaining independent binary searches.
-
-The request-grammar AST for `patch` borrows paths, anchors and update-hunk
-lines from its owned `PatchArgs.patch` string through planning. An add-file
-section retains just a byte range and precomputed output size/line count,
-then writes the output in one pass; it allocates no per-line strings or slice
-vector, even for dense additions. `Snapshot::verify` compares the open pinned
-source against its retained plan with a fixed 64 KiB buffer and one extra-byte
-probe instead of allocating another complete snapshot. `edit` mutates common
-single matches in place and compacts non-growing multi-match replacements via
-byte-level `memchr` search, avoiding repeated full-suffix UTF-8 validation;
-complex growing multi-match cases retain the standard library implementation.
-
-The `grep` source reader retains its bounded byte buffer after the shared
-`text_bytes` validation, so search borrows the UTF-8 view rather than cloning
-it. A content page scans matching lines to retain only bounded selected
-indices and adjacent page boundaries, then captures their at-most-8-line
-contexts in one pass. The renderer reuses this bounded borrowed cache for
-output-fit prefixes, instead of rescanning deep source offsets for each
-rejected candidate; there is no full line/match index. Files/count results count hits directly from iterators. Discovery retains only the candidate paths the scan-file budget can actually visit (4096 in production), rather than the larger historical hard cap. Line-oriented content labels escape delimiter/control-bearing UTF-8 names and byte-escape invalid-UTF-8 Unix names, while ordinary paths keep the familiar format. Original
-paging, context clipping, markers and scan budgets remain intact.
+`grep` counts bytes scanned separately from the serialized result budget.
+Content pages retain bounded matching line indices and context, not a
+full-file line index. `context` supplies both sides; `before` and `after`
+override their respective sides, including zero. Context lines do not
+consume primary hit offsets. The shared schema caps each side at 128.
 
 Standard-header HTTP preflight first deserializes only a borrowed method and
 tool name; for known tools the unchanged request goes straight to rmcp without
 a redundant JSON `Value` tree. Unknown tools still use the original complete
 canonicalization, including header-consistency checks. The embedded OpenAI
 adapter clones a JSON-RPC request only when rewriting an unknown tool name.
-Binary input decoding consumes encoded owned strings instead of holding every
-encoded range beside the retained decoded buffers. Byte-identical `bedit`
-ranges are checked against the pinned source and its revalidated digest before
-returning without staging any temporary file.
-
-`patch` builds a borrowed `WorkingLine` index from `split_terminator('\n')`:
-real blank lines remain addressable, but a terminal LF does not create a
-phantom context line. Trailing-LF presence is tracked independently for exact
-output reconstruction; a CR in an LF-formatted patch hunk is literal content,
-whereas a CRLF patch header identifies delimiter CRs to strip from hunk
-syntax. CRs belonging to source CRLF delimiters are distinguished from
-literal trailing CRs. The shared `LineOutput` delays writing one line so an
-unterminated source line can gain a CRLF separator when appended to; its
-extra delimiter byte is counted before allocation. An unterminated line ending
-in literal CR also requires a *separate* CR for the new delimiter, even in an
-LF-style file; new lines with literal terminal CR follow the same rule.
-Turning a formerly terminated line into EOF clears its separator metadata. Context-only hunks
-advance the cursor without a replacement vector. Source-consuming context
-references use one pointer per parsed `PatchLine`, and their KMP scratch table
-is precharged against the existing mutation plan. The shared allocation-free `visit_hunk` enumerates context, removal and
-addition actions identically for byte-size preflight, direct output and
-in-place editing. Context boundaries separate edit groups. Added lines inherit their
-positionally corresponding removed lines' separators, with excess additions
-reusing the last removed line's style; pure insertions use their actual
-insertion site. Unrelated context cannot change separator bytes in
-mixed-ending files. `add_file_line` is also shared by `*** Add File` parsing/byte accounting
-and output: bare and prefixed CRLF blank lines are equivalent without per-line
-allocations. For a final mutating hunk,
-`LineOutput` writes prefix, replacement and suffix directly into the result
-without expanding the borrowed line index. Earlier hunks shift the index
-in place and save only the source lines they actually consume, instead of
-allocating a duplicate replacement-sized vector. Both preserve the shared
-64 MiB planning budget and the existing output-before-commit checks.
-
-`mcp::tools::matching::scan_sequence` implements a single generic KMP scan over
-ordered inputs. `patch` uses it to locate hunk context in linear comparisons
-rather than checking every candidate position against every context line. Exact
-matching takes priority; whitespace-trimmed matching runs only if no exact
-candidate exists. The helper reports overlapping occurrences through a callback,
-so ambiguity diagnostics retain only a bounded preview of matching line numbers.
-
-`edit` streams literal match positions for count and at most ten diagnostic
-lines, with no per-match offsets retained. `patch` keeps only bounded hunk
-ambiguity locations and represents source/added lines as borrowed
-`WorkingLine` descriptors. For LF patch additions to CRLF files, a one-bit
-trailing-CR flag is emitted directly into the final String rather than
-allocating `Cow::Owned` for every line; its temporary line-index work is
-accounted separately from the output-file
-write limit, including growth projected before each hunk. It rejects section
-33 while parsing. `bedit` rejects range 33 during deserialization and streams
-source hashing and range replacement in 64 KiB chunks. Shared staged-update
-writer callbacks in the Unix descriptor backend and Windows path backend
-retain mode/DACL preservation, cancellation cleanup and the commit-time
-SHA-256 precondition without retaining source plus output in memory.
+Binary requests use the shared byte-range planner and the platform's
+staged writer. A mutation precondition must hold at publication, not just
+at initial inspection. See also [Binary MCP content](#binary-mcp-content).
 
 ## Profiles and persisted defaults
 
@@ -485,7 +412,7 @@ parallelism is unrestricted beyond the tool's own limits. The OpenAI tunnel
 alone uses its separate transport-level in-flight ceiling. The aggregate
 resource implications are accepted, not an omitted admission mechanism.
 Native file I/O
-uses `src/secure_fs.rs`: canonical policy authorization first, followed by
+uses the Unix backend prepared in `src/mcp/shared_fs.rs`: canonical policy authorization first, followed by
 kernel-enforced `openat2` traversal from pinned allowed-directory handles
 (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, plus `RESOLVE_NO_XDEV` inside
 normal grants). Reads, edits, binary patching, recursive listing, writes and
@@ -499,7 +426,7 @@ such as `/bin -> usr/bin` becomes a sandbox symlink, so deny and protected
 masks, applied to canonical objects, cover every spelling.
 Read+write tools select the narrower pinned grant root, rather than relying
 only on the writable ancestor, and duplicate grants reuse the same inode.
-Native mutations share `src/mutation.rs`: sorted exact-path mutexes preserve
+Native mutations share a locking protocol: sorted exact-path mutexes preserve
 pathname/topology ordering, and Unix additionally derives a stable target key
 from the nearest existing ancestor's `(dev, ino)` plus the remaining relative
 file path. This makes lexical/bind aliases of one directory entry converge on
@@ -561,34 +488,52 @@ temporarily unavailable required sources rather than dropping them.
 The implementation defines:
 
 ~~~text
-discovery   ls     grep
+discovery   ls     find    grep
+lifecycle   cp     mv      rm
 text        read   write   edit   patch
 binary      bread  bwrite  bedit
-shell       bash   powershell
-construct   shell(background:true)  batch(background:true)
+shell       bash   pwsh   powershell
+graph       batch
 jobs        jobs_list jobs_get jobs_read jobs_ack jobs_send jobs_cancel
 ~~~
 
-`JobManager` is the single shell execution-lifetime owner below both protocol surfaces. Admission, request-key dedupe, runner registration and shutdown share one state lock, closing create/attach teardown races. Each job has queued/running/terminal phases; under `--serialize`/Windows the runner acquires the operation gate before path/mount preparation, and the execution timeout starts only after preparation and `mark_running`. The manager owns cancellation, stable ids, task TTL state, request-id replay mapping, explicit read leases, a 64 MiB retained prefix per stdout/stderr stream, and a configurable aggregate session quota (512 MiB default). Once either ceiling omits one byte, that stream becomes permanently drain-only so the durable file remains one exact prefix even if session capacity later returns. OpenAI non-idempotent `tools/call` requests first pass through a process-lifetime replay ledger above MCP dispatch. Replay protection is declared explicitly by the central `ToolSpec.request_replay` field: one request key has exactly one execution leader, concurrent copies wait/replay, and a terminal response is serialized once into cached `Bytes`. Each `Ready`/`Uncertain` terminal POST holds a replay delivery lease so expiry cannot remove or transform that generation during the network await; positive delivery commits the outer 120-second tombstone before that lease is released or nested shell replay state is acknowledged/retired, while failed/cancelled delivery releases the lease and applies any deferred expiry. Replay keys are scoped by endpoint+tunnel+organization+request id and intentionally exclude the Runtime API key, so key rotation preserves dedupe. Replayable response bodies are additionally bound to the prepared execution-authority generation; filesystem/shell/network/mount/host capability changes, prepared object identity changes, shell timeout changes, or output/read/write/task-result ceiling changes drop cached bytes and retain only fail-closed identity. Runtime API-key, ngrok-token, OAuth owner-password, and unrelated HTTP auth/bind changes do not alter execution authority. Job-session reuse separately binds the OpenAI endpoint+tunnel+organization namespace so hidden request keys cannot cross logical tunnels. OpenAI control-plane base URLs use one parsed canonical form: scheme/host spelling, default ports and dot segments are normalized and trailing slashes are removed. Tunnel request identity, job-session namespace and management/runtime URLs all use that form, so equivalent endpoint spellings cannot split exactly-once replay or revoke durable jobs. Linux sandboxed hidden shell executions additionally bind the live per-command guard generation captured from the exact deny/protected set used to build that command. Cached synchronous delivery and final hidden retirement both revalidate that same generation: a later guard retarget makes cached delivery fail closed, cancellation-requests still-running hidden work, and discards terminal hidden output instead of promoting it to a compatibility handle. Each record also binds a canonical SHA-256 of the complete semantic MCP request: the JSON-RPC body plus every effective forwarded MCP protocol/routing header. Forwarded headers are normalized by the same validation path used for embedded dispatch, so dropped or empty groups cannot split replay identity. Public MCP `_meta`, MRTR fields and future request parameters participate automatically; only locally-derived `io.abird.dotlink/*` keys in the exact top-level `params._meta` object are excluded; nested lookalikes remain semantic, so one hosted request id cannot replay a response under different protocol/correlation semantics or authorize a different side effect. The ledger survives in-process runtime restarts, admits at most 65,536 identities, reserves the 10 MiB hosted worst-case before executing a side effect under a 256 MiB serialized-response budget, then shrinks completed entries to their actual terminal bytes. A full undelivered terminal body is retained for one 120-second hosted replay horizon only; expiry releases its bytes and keeps a zero-byte fail-closed identity, or `RecoverableShell` when the exact inner execution can regenerate the response, for one additional 120-second safety grace. Final expiry removes non-shell identities; shell identities enter coordinated `JobManager` retirement and first revalidate the stored live guard generation. Current authority exposes the same execution as a compatibility job; revoked authority cancellation-requests still-running hidden work and discards it once terminal. Retirement then clears the transport key and converts the outer identity to one final zero-byte `Uncertain` tombstone for another hosted replay horizon before removal, so the handoff never reopens the request. Retirement uses O(1) queue membership, handles at most 16 items per prune, and stops a batch at the first capacity-blocked handoff. Reservation accounting is incremental and response-body/delivered/retired expirations are consumed from one FIFO deadline queue rather than by rescanning the map. A logical namespace change is the only deliberate full-map operation: cached response bytes from the old endpoint/tunnel/organization are released and those identities become 120-second fail-closed retired tombstones. The larger identity ceiling exists for tiny delivered tombstones so the 120-second protection window does not become an artificial throughput cap; replayable response bytes remain governed by the tighter memory budget. An actively executing `InFlight` leader is never discarded merely by wall clock. Once a response attempt ends, `Uncertain`/`RecoverableShell` state follows the bounded two-stage safety grace above; namespace retirement still converts old-namespace state to bounded fail-closed tombstones. The hosted dispatch deadline independently bounds every replay-protected response attempt. A filesystem mutator that may have crossed commit becomes fail-closed `Uncertain` and releases the tunnel attempt; a timed-out/cancelled shell or a background shell handoff becomes `RecoverableShell`; it may re-enter dispatch only when the current `JobManager` still owns the exact request key. If reload/authority replacement destroyed that owner, the outer request becomes `Uncertain` and cannot execute again. OpenAI request-key shell jobs use terminal metadata plus the existing stdout/stderr spools as their exact replay source until terminal delivery is confirmed. Inner delivery explicitly distinguishes `Pending` from committed `Synchronous`/durable response state. The manager itself rejects positive acknowledgement of `Pending`, so caller mistakes cannot consume an uncommitted request key: a redelivery admission or retained-capacity error while still pending is not published as that durable request's terminal result; it does not consume the request key and the outer replay state returns to `RecoverableShell`. Failed, expired, or ambiguous delivery of a committed representation keeps the nested state, while only confirmed successful delivery of that committed representation retires the key and removes hidden state after successful cleanup (or leaves bounded `CleanupOnly` retry state). Three orthogonal pieces of state keep this lifecycle explicit: `JobDisposition::{Pending,Synchronous,Compatibility,NativeTask}` fixes the first committed wire representation; a response-attempt lease count protects only callers that are actively deciding that representation; and `RetentionClass::{Ordinary,TransportOnly,CleanupOnly}` says which capacity pool owns the entry. The first disposition commit is atomic under the manager lock and every concurrent/redelivered caller replays it. When the last active keyed request future drops while disposition is still pending, the lease transition moves the execution to `TransportOnly`: request-key dedupe, runner and spools survive, but the 256 ordinary retained-job slots are released. A surviving concurrent response attempt keeps the ordinary slot until it commits or also disappears. A dropped unkeyed local request instead commits a compatibility job so the side effect is discoverable through `jobs_list`. Keyed synchronous replay also lives in `TransportOnly` until positive delivery. Any still-present transport request key is exempt from generic job TTL and remains the dedupe authority until positive delivery or final coordinated transport replay retirement clears it; `request_jobs + CleanupOnly` share the 4096-entry transport-retention cap and all bytes remain under the aggregate spool quota. The first later live response attempt from `TransportOnly` atomically reacquires an ordinary slot before it can wait/render/choose a response; if capacity is unavailable the redelivery fails before handoff while the request key stays replayable. Durable exposure retains that reservation; synchronous replay returns to transport-only retention. Positive delivery removes hidden synchronous state after cleanup, but for an exposed job/task it starts a fresh full user-visible retention window independent of execution completion; native Task TTL during replay is derived so a delayed receipt cannot arrive already expired. Exposed compatibility/native jobs stay `Ordinary`. Hidden positive delivery removes metadata immediately once cleanup succeeds. `ActiveTransports` derives shared transport constraints. Private request constraints are carried through rmcp `_meta` only with a redacted opaque per-runtime capability token; OpenAI normalizes missing/null metadata into an object, rejects other types before dispatch, and clears the complete `io.abird.dotlink/*` namespace before inserting trusted fields. Public HTTP/stdio values with the same names are ignored. Result-budget authentication covers both `tools/call` and native `tasks/*` methods; Task handlers bound `McpError` diagnostics and verify completed `GetTaskResult` serialization against that ceiling. The embedded OpenAI boundary additionally rejects body routing/reflected strings above 4 KiB (`id`, method, protocol version, name/URI/taskId and schema-routed parameters) before rmcp deserialization/header validation; malformed or oversized routing headers are omitted as whole groups so rmcp produces compact missing-header errors rather than reflecting attacker-sized values. There is no duplicate full task-result file. Native MCP Tasks reconstruct the exact original shell `CallToolResult` from leased spools and are exposed only when the configured ordinary-result ceiling is worst-case safe for the minimum native-task result budget of every active transport sharing the runtime (and the current request); otherwise the same execution is exposed through the compatibility job surface. `jobs_read` is pure/replayable; only `jobs_ack` advances cleanup watermarks, and active readers defer cleanup. Fully acknowledged compatibility output is deleted and its exposed metadata becomes reclaimable under capacity pressure; native Tasks compact it to the exact ordinary-result prefix required by future `tasks/get` calls and keep only that prefix through task retention. Cleanup/compaction failures remain pending and are retried by later acknowledgements/sweeps; current retained bytes and release state are per stream, while terminal capture lengths remain immutable for ACK/replay history. Retention expiry is a public availability boundary: expired entries are hidden from job/task lookups and `jobs_list` immediately, while internal metadata may persist only long enough to retry failed physical cleanup. `jobs_list` recovers exposed ids after a lost receipt before expiry. Automatic recovery prepares authority once into `PreparedMachine`. The lazily materialized per-JobManager spool root is authority-bound by its random session pathname (including lexical/resolved spellings through XDG symlink parents), not by a transient missing-vs-present inode; external protected paths remain object-identity-sensitive. The prepared snapshot contains: canonical policy, resolved guards, descriptor-pinned shell mounts, pinned host resources, pinned Unix/macOS `SecureFs` grant roots, and prepared shell/Bubblewrap executables are frozen together with their object identities. Executable authority includes the canonical source path, native dev/inode/rdev on Unix and the prepared executable SHA-256; Linux runtime execution consumes the sealed bytes represented by that digest. The Linux shell mount fingerprint covers the pinned directory identity, canonical source, target, effective mode and environment. That frozen snapshot is fingerprinted and then consumed directly by `LocalMachine`; construction performs no second authority traversal. Descriptor-backed mount/host/root identity comes from one fallible native file-identity primitive; inability to identify an already-pinned capability aborts preparation instead of degrading the fingerprint to nullable fields. Windows path identities use volume/file index. Reuse occurs only after a successful snapshot proves equality; preparation failure, identity change, manual reload or normal exit cancels+awaits the old session. New manager intent/policy binding is performed unconditionally in release builds, with debug assertions only checking the result. `Drop` remains only a fallback.
+Set `background: true` on the platform shell tool or `batch` for an immediate
+Job reference. Pass it as `ref` to `jobs_get` for status or `jobs_read` for
+output. `jobs_read.offset` is a signed raw-byte offset: `-N` requests an
+immediate snapshot of up to the last N retained bytes, subject to `limit`.
+For negative offsets, omit `wait_ms` or set it to zero. Returned `offset` and
+`next_offset` are absolute.
 
-The visible router is policy-specific.
+`JobManager` in `src/jobs.rs` owns Process and Graph execution lifetimes below both protocol surfaces. Admission, request-key dedupe, runner registration and shutdown share one state lock, closing create/attach teardown races. Each job has queued/running/terminal phases; under `--serialize`/Windows the runner acquires the operation gate before path/mount preparation, and the execution timeout starts only after preparation and `mark_running`. The manager owns cancellation, stable ids, task TTL state, request-id replay mapping, explicit read leases, a 64 MiB retained prefix per stdout/stderr stream, and a configurable aggregate session quota (512 MiB default). Once either ceiling omits one byte, that stream becomes permanently drain-only so the durable file remains one exact prefix even if session capacity later returns. OpenAI non-idempotent `tools/call` requests first pass through a process-lifetime replay ledger above MCP dispatch. Replay protection is declared explicitly by the central `ToolSpec.request_replay` field: one request key has exactly one execution leader, concurrent copies wait/replay, and a terminal response is serialized once into cached `Bytes`. Each `Ready`/`Uncertain` terminal POST holds a replay delivery lease so expiry cannot remove or transform that generation during the network await; positive delivery commits the outer 120-second tombstone before that lease is released or nested shell replay state is acknowledged/retired, while failed/cancelled delivery releases the lease and applies any deferred expiry. Replay keys are scoped by endpoint+tunnel+organization+request id and intentionally exclude the Runtime API key, so key rotation preserves dedupe. Replayable response bodies are additionally bound to the prepared execution-authority generation; filesystem/shell/network/mount/host capability changes, prepared object identity changes, shell timeout changes, or output/read/write/task-result ceiling changes drop cached bytes and retain only fail-closed identity. Runtime API-key, ngrok-token, OAuth owner-password, and unrelated HTTP auth/bind changes do not alter execution authority. Job-session reuse separately binds the OpenAI endpoint+tunnel+organization namespace so hidden request keys cannot cross logical tunnels. OpenAI control-plane base URLs use one parsed canonical form: scheme/host spelling, default ports and dot segments are normalized and trailing slashes are removed. Tunnel request identity, job-session namespace and management/runtime URLs all use that form, so equivalent endpoint spellings cannot split exactly-once replay or revoke durable jobs. Linux sandboxed hidden shell executions additionally bind the live per-command guard generation captured from the exact deny/protected set used to build that command. Cached synchronous delivery and final hidden retirement both revalidate that same generation: a later guard retarget makes cached delivery fail closed, cancellation-requests still-running hidden work, and discards terminal hidden output instead of promoting it to a compatibility handle. Each record also binds a canonical SHA-256 of the complete semantic MCP request: the JSON-RPC body plus every effective forwarded MCP protocol/routing header. Forwarded headers are normalized by the same validation path used for embedded dispatch, so dropped or empty groups cannot split replay identity. Public MCP `_meta`, MRTR fields and future request parameters participate automatically; only locally-derived `io.abird.dotlink/*` keys in the exact top-level `params._meta` object are excluded; nested lookalikes remain semantic, so one hosted request id cannot replay a response under different protocol/correlation semantics or authorize a different side effect. The ledger survives in-process runtime restarts, admits at most 65,536 identities, reserves the 10 MiB hosted worst-case before executing a side effect under a 256 MiB serialized-response budget, then shrinks completed entries to their actual terminal bytes. A full undelivered terminal body is retained for one 120-second hosted replay horizon only; expiry releases its bytes and keeps a zero-byte fail-closed identity, or `RecoverableShell` when the exact inner execution can regenerate the response, for one additional 120-second safety grace. Final expiry removes non-shell identities; shell identities enter coordinated `JobManager` retirement and first revalidate the stored live guard generation. Current authority exposes the same execution as a compatibility job; revoked authority cancellation-requests still-running hidden work and discards it once terminal. Retirement then clears the transport key and converts the outer identity to one final zero-byte `Uncertain` tombstone for another hosted replay horizon before removal, so the handoff never reopens the request. Retirement uses O(1) queue membership, handles at most 16 items per prune, and stops a batch at the first capacity-blocked handoff. Reservation accounting is incremental and response-body/delivered/retired expirations are consumed from one FIFO deadline queue rather than by rescanning the map. A logical namespace change is the only deliberate full-map operation: cached response bytes from the old endpoint/tunnel/organization are released and those identities become 120-second fail-closed retired tombstones. The larger identity ceiling exists for tiny delivered tombstones so the 120-second protection window does not become an artificial throughput cap; replayable response bytes remain governed by the tighter memory budget. An actively executing `InFlight` leader is never discarded merely by wall clock. Once a response attempt ends, `Uncertain`/`RecoverableShell` state follows the bounded two-stage safety grace above; namespace retirement still converts old-namespace state to bounded fail-closed tombstones. The hosted dispatch deadline independently bounds every replay-protected response attempt. A filesystem mutator that may have crossed commit becomes fail-closed `Uncertain` and releases the tunnel attempt; a timed-out/cancelled shell or a background shell handoff becomes `RecoverableShell`; it may re-enter dispatch only when the current `JobManager` still owns the exact request key. If reload/authority replacement destroyed that owner, the outer request becomes `Uncertain` and cannot execute again. OpenAI request-key shell jobs use terminal metadata plus the existing stdout/stderr spools as their exact replay source until terminal delivery is confirmed. Inner delivery explicitly distinguishes `Pending` from committed `Synchronous`/durable response state. The manager itself rejects positive acknowledgement of `Pending`, so caller mistakes cannot consume an uncommitted request key: a redelivery admission or retained-capacity error while still pending is not published as that durable request's terminal result; it does not consume the request key and the outer replay state returns to `RecoverableShell`. Failed, expired, or ambiguous delivery of a committed representation keeps the nested state, while only confirmed successful delivery of that committed representation retires the key and removes hidden state after successful cleanup (or leaves bounded `CleanupOnly` retry state). Three orthogonal pieces of state keep this lifecycle explicit: `JobDisposition::{Pending,Synchronous,Compatibility,NativeTask}` fixes the first committed wire representation; a response-attempt lease count protects only callers that are actively deciding that representation; and `RetentionClass::{Ordinary,TransportOnly,CleanupOnly}` says which capacity pool owns the entry. The first disposition commit is atomic under the manager lock and every concurrent/redelivered caller replays it. When the last active keyed request future drops while disposition is still pending, the lease transition moves the execution to `TransportOnly`: request-key dedupe, runner and spools survive, but the 256 ordinary retained-job slots are released. A surviving concurrent response attempt keeps the ordinary slot until it commits or also disappears. A dropped unkeyed local request instead commits a compatibility job so the side effect is discoverable through `jobs_list`. Keyed synchronous replay also lives in `TransportOnly` until positive delivery. Any still-present transport request key is exempt from generic job TTL and remains the dedupe authority until positive delivery or final coordinated transport replay retirement clears it; `request_jobs + CleanupOnly` share the 4096-entry transport-retention cap and all bytes remain under the aggregate spool quota. The first later live response attempt from `TransportOnly` atomically reacquires an ordinary slot before it can wait/render/choose a response; if capacity is unavailable the redelivery fails before handoff while the request key stays replayable. Durable exposure retains that reservation; synchronous replay returns to transport-only retention. Positive delivery removes hidden synchronous state after cleanup, but for an exposed job/task it starts a fresh full user-visible retention window independent of execution completion; native Task TTL during replay is derived so a delayed receipt cannot arrive already expired. Exposed compatibility/native jobs stay `Ordinary`. Hidden positive delivery removes metadata immediately once cleanup succeeds. `ActiveTransports` derives shared transport constraints. Private request constraints are carried through rmcp `_meta` only with a redacted opaque per-runtime capability token; OpenAI normalizes missing/null metadata into an object, rejects other types before dispatch, and clears the complete `io.abird.dotlink/*` namespace before inserting trusted fields. Public HTTP/stdio values with the same names are ignored. Result-budget authentication covers both `tools/call` and native `tasks/*` methods; Task handlers bound `McpError` diagnostics and verify completed `GetTaskResult` serialization against that ceiling. The embedded OpenAI boundary additionally rejects body routing/reflected strings above 4 KiB (`id`, method, protocol version, name/URI/taskId and schema-routed parameters) before rmcp deserialization/header validation; malformed or oversized routing headers are omitted as whole groups so rmcp produces compact missing-header errors rather than reflecting attacker-sized values. There is no duplicate full task-result file. Native MCP Tasks reconstruct the exact original shell `CallToolResult` from leased spools and are exposed only when the configured ordinary-result ceiling is worst-case safe for the minimum native-task result budget of every active transport sharing the runtime (and the current request); otherwise the same execution is exposed through the compatibility job surface. `jobs_read` never acknowledges output; only `jobs_ack` advances cleanup watermarks, and active readers defer cleanup. Fully acknowledged compatibility output is deleted and its exposed metadata becomes reclaimable under capacity pressure; native Tasks compact it to the exact ordinary-result prefix required by future `tasks/get` calls and keep only that prefix through task retention. Cleanup/compaction failures remain pending and are retried by later acknowledgements/sweeps; current retained bytes and release state are per stream, while terminal capture lengths remain immutable for ACK/replay history. Retention expiry is a public availability boundary: expired entries are hidden from job/task lookups and `jobs_list` immediately, while internal metadata may persist only long enough to retry failed physical cleanup. `jobs_list` recovers exposed ids after a lost receipt before expiry. Automatic recovery prepares authority once into `PreparedMachine`. The lazily materialized per-JobManager spool root is authority-bound by its random session pathname (including lexical/resolved spellings through XDG symlink parents), not by a transient missing-vs-present inode; external protected paths remain object-identity-sensitive. The prepared snapshot contains: canonical policy, resolved guards, descriptor-pinned shell mounts, pinned host resources, pinned Unix/macOS `SecureFs` grant roots, and prepared shell/Bubblewrap executables are frozen together with their object identities. Executable authority includes the canonical source path, native dev/inode/rdev on Unix and the prepared executable SHA-256; Linux runtime execution consumes the sealed bytes represented by that digest. The Linux shell mount fingerprint covers the pinned directory identity, canonical source, target, effective mode and environment. That frozen snapshot is fingerprinted and then consumed directly by `LocalMachine`; construction performs no second authority traversal. Descriptor-backed mount/host/root identity comes from one fallible native file-identity primitive; inability to identify an already-pinned capability aborts preparation instead of degrading the fingerprint to nullable fields. Windows path identities use volume/file index. Reuse occurs only after a successful snapshot proves equality; preparation failure, identity change, manual reload or normal exit cancels+awaits the old session. New manager intent/policy binding is performed unconditionally in release builds, with debug assertions only checking the result. `Drop` remains only a fallback.
 
-Default:
+For a hosted shell or Graph, redelivery first reattaches to the keyed Job.
+It never prepares a committed Graph against a changed tree. Inline results
+use the retained output and the original receipt timestamp; compatibility
+handoffs retain their first bounded status and reference even after settlement.
+The transport owns the serialized response and positive delivery. An unknown
+synchronous outcome remains discoverable via `jobs_list` after delivery.
+
+The visible router is policy-specific. Any read, write or shell grant enables
+`batch` and the Job controls above except `jobs_send`, which requires shell access.
+
+Default filesystem tools include:
 
 ~~~text
 ls
+find
 grep
 read
 bread
 ~~~
 
-Write tools are hidden if no write capability exists.
-
-`edit`, `patch`, and `bedit` need an overlapping read+write grant.
+Write grants enable `write`, `bwrite`, `mv` and `rm`. `cp` requires read
+on the source and write on the destination. `edit`, `patch` and `bedit`
+need an overlapping read+write grant. Tool visibility does not authorize
+an individual path.
 
 Shell is hidden unless explicitly enabled.
 
-Only bash is exposed on Unix and only powershell on Windows. Executable discovery selects a runnable regular file rather than merely the first matching pathname: Unix candidates are checked with the process's effective `X_OK` decision, covering ownership classes, ACLs and mount execution policy, so an unusable earlier PATH entry cannot shadow a later usable shell or Bubblewrap binary. Runtime preparation converts the resolved shell and Bubblewrap into `PreparedExecutable` capabilities and fingerprints their native identities. On Linux the exact pinned source object—not an earlier pathname lookup—must pass the effective `X_OK` check before its bytes are copied into a sealed executable `memfd`; modern kernels are requested with `MFD_EXEC | MFD_ALLOW_SEALING | MFD_CLOEXEC`, pre-`MFD_EXEC` kernels use the compatible legacy flags, and a hardened kernel that prohibits executable memfds fails startup with an operator-facing diagnostic. Bubblewrap executes that immutable snapshot through `/proc/self/fd/<fd>` from an empty inherited host environment; the sealed shell bytes are materialized at the canonical sandbox path with `--perms 0500 --ro-bind-data`, avoiding anonymous-memfd mount-source path resolution. Bubblewrap's exact pinned launcher source must have host-managed provenance before its sealed snapshot can execute. Ordinary launchers require a root-owned source with no group/other write bits beneath a canonical ancestor chain that is entirely root-owned and non-group/world-writable; FUSE sources are rejected. Nix store launchers are the explicit package-store exception: the canonical path must be a real `/nix/store/<hash>-...` item with a non-writable item/file chain on the exact same non-FUSE kernel mount as `/nix/store`. Traditional daemon-managed stores may be writable at the root only when that root is root-owned and non-writable or sticky and the complete selected item chain is root-owned; UID-remapped/rootless stores instead require the whole `/nix/store` view to be read-only. Nix-store immutability establishes eligible bytes, not selection authority: both root and unprivileged dotlink accept a Nix launcher only when the exact derivation is compiled into the dotlink build (`DOTLINK_BUILD_BWRAP`) or a root-owned final PATH symlink with root-owned non-group/world-writable resolved parent directories (for example a system-profile `bwrap` symlink) selected it. A direct user-selected `/nix/store/.../bwrap` is rejected unless it is the build-pinned derivation. UID-remapped/read-only Nix-store provenance remains unprivileged-only even after trusted selection; root requires traditional root-owned store provenance because a read-only mapped launcher view cannot establish provenance for the dynamic loader and shared-library closure. Bubblewrap discovery evaluates the complete provenance gate per executable PATH candidate and skips rejected shadows in favor of a later trusted candidate; user-controlled PATH entries cannot authorize arbitrary store code for host-side root execution. Linux execution consumes the pinned sealed snapshot rather than reopening that pathname. The system-managed native launcher's host loader/package closure is trusted host configuration, so sandboxed root-RW grants remain compatible with immutable package-store launchers. Setuid/setgid or Linux file-capability launchers and `#!` wrappers are also rejected because sealed byte snapshots intentionally drop those host execution semantics. Ordinary shell wrappers remain supported by child-only descriptor inheritance. Preparation computes authority without executing a newly discovered Bubblewrap; capability probing occurs only after a new authority is safe to activate, after any incompatible old job session has been revoked. Non-Linux launchers revalidate their prepared identity and digest immediately before pathname spawn. Bubblewrap preparation/probing failures are operator configuration errors.
+The shell tool is `bash` on Unix and either `pwsh` or `powershell` on Windows, matching the prepared interpreter. Executable discovery selects a runnable regular file rather than merely the first matching pathname: Unix candidates are checked with the process's effective `X_OK` decision, covering ownership classes, ACLs and mount execution policy, so an unusable earlier PATH entry cannot shadow a later usable shell or Bubblewrap binary. Runtime preparation converts the resolved shell and Bubblewrap into `PreparedExecutable` capabilities and fingerprints their native identities. On Linux the exact pinned source object—not an earlier pathname lookup—must pass the effective `X_OK` check before its bytes are copied into a sealed executable `memfd`; modern kernels are requested with `MFD_EXEC | MFD_ALLOW_SEALING | MFD_CLOEXEC`, pre-`MFD_EXEC` kernels use the compatible legacy flags, and a hardened kernel that prohibits executable memfds fails startup with an operator-facing diagnostic. Bubblewrap executes that immutable snapshot through `/proc/self/fd/<fd>` from an empty inherited host environment; the sealed shell bytes are materialized at the canonical sandbox path with `--perms 0500 --ro-bind-data`, avoiding anonymous-memfd mount-source path resolution. Bubblewrap's exact pinned launcher source must have host-managed provenance before its sealed snapshot can execute. Ordinary launchers require a root-owned source with no group/other write bits beneath a canonical ancestor chain that is entirely root-owned and non-group/world-writable; FUSE sources are rejected. Nix store launchers are the explicit package-store exception: the canonical path must be a real `/nix/store/<hash>-...` item with a non-writable item/file chain on the exact same non-FUSE kernel mount as `/nix/store`. Traditional daemon-managed stores may be writable at the root only when that root is root-owned and non-writable or sticky and the complete selected item chain is root-owned; UID-remapped/rootless stores instead require the whole `/nix/store` view to be read-only. Nix-store immutability establishes eligible bytes, not selection authority: both root and unprivileged dotlink accept a Nix launcher only when the exact derivation is compiled into the dotlink build (`DOTLINK_BUILD_BWRAP`) or a root-owned final PATH symlink with root-owned non-group/world-writable resolved parent directories (for example a system-profile `bwrap` symlink) selected it. A direct user-selected `/nix/store/.../bwrap` is rejected unless it is the build-pinned derivation. UID-remapped/read-only Nix-store provenance remains unprivileged-only even after trusted selection; root requires traditional root-owned store provenance because a read-only mapped launcher view cannot establish provenance for the dynamic loader and shared-library closure. Bubblewrap discovery evaluates the complete provenance gate per executable PATH candidate and skips rejected shadows in favor of a later trusted candidate; user-controlled PATH entries cannot authorize arbitrary store code for host-side root execution. Linux execution consumes the pinned sealed snapshot rather than reopening that pathname. The system-managed native launcher's host loader/package closure is trusted host configuration, so sandboxed root-RW grants remain compatible with immutable package-store launchers. Setuid/setgid or Linux file-capability launchers and `#!` wrappers are also rejected because sealed byte snapshots intentionally drop those host execution semantics. Ordinary shell wrappers remain supported by child-only descriptor inheritance. Preparation computes authority without executing a newly discovered Bubblewrap; capability probing occurs only after a new authority is safe to activate, after any incompatible old job session has been revoked. Non-Linux launchers revalidate their prepared identity and digest immediately before pathname spawn. Bubblewrap preparation/probing failures are operator configuration errors.
 
 Shell stdin is fed concurrently after stdout/stderr drains start. A child may intentionally close its stdin without consuming all supplied bytes; `BrokenPipe` therefore ends input delivery but does not fail or terminate an otherwise valid command. Other stdin I/O failures remain execution failures, and the child's exit status remains authoritative after an early close.
 
@@ -803,52 +748,35 @@ Dist outputs use stable filenames plus SHA-256 sidecars so CI and local releases
 
 ## Tool layout
 
-The machine and its policy live in `src/mcp.rs`; the tools live one family per
-module under `src/mcp/tools/`, each with its own `#[tool_router]`:
+`src/mcp.rs` combines the shell and Job routers with the shared `aw-tools`
+filesystem surface before filtering by policy:
 
 ~~~text
 src/mcp.rs              policy, pinned descriptors, capability table, ServerHandler
-src/staging.rs          staging mode/naming policy + cancellation-safe path backend
-src/mutation.rs         exact + stable Unix target locks; cross-process directory locks
-src/secure_fs.rs        Linux descriptor-rooted IO and the fd-based staging backend
-src/mcp/tools/mod.rs    walk, glob grammar, limits, markers, snapshot commit
-src/mcp/tools/{ls,grep,text,edit,patch,binary,shell}.rs
+src/jobs.rs             JobManager, execution lifetime, output and retention
+src/secure_fs.rs        pinned Unix shell and sandbox capabilities
+src/mcp/shared_fs.rs    prepared filesystem grants and exclusions
+src/mcp/tools/mod.rs    shared MCP transport helpers
+src/mcp/tools/shared_native.rs  aw-tools filesystem projection and dispatch
+src/mcp/tools/shell.rs  platform shell tools
+src/mcp/tools/graph.rs  Graph preparation and execution
+src/mcp/tools/jobs.rs   batch and jobs_* routes
 ~~~
 
 Two shared rules keep the surface composed rather than copied:
 
 - `TOOL_SPECS` in `src/mcp.rs` is the only record of a tool's capability and
   concurrency class; visibility, the platform operation gate, `--list-tools` and
-  the TOOL log all read it. A new tool is one module, one router, one line.
-- An existing-file text mutation is plan → verify → stage → commit.
-  `Snapshot::verify` re-reads the file and produces the only `Verified` token
-  that can stage an update, so an update cannot skip the re-check. Creates
-  (`write`, `bwrite`, `*** Add File`) have no prior content and stage directly.
-  Staging flushes the bytes to a sibling temporary; committing renames it over
-  the target, or uses a no-overwrite hard link / Windows move for creates. Tools that
-  write several files stage all of them before committing any.
+  the TOOL log all read it.
+- The shared filesystem dispatcher uses the prepared Unix or Windows
+  capability set for each operation. Private staging objects are identified
+  by the registry, not just by filename. The backend rechecks publication
+  preconditions; a multi-file update does not imply a filesystem-wide
+  transaction. Inspect partial or uncertain effects before retrying.
 
-Writes never truncate in place: `write`, `bwrite`, `edit`, `patch` and `bedit`
-all go through `SecureFs::stage`/`stage_update`/`stage_create`/`StagedWrite::commit`,
-which writes a sibling temporary beneath the pinned parent directory and
-installs it atomically. `src/staging.rs` owns the rules both backends share — the
-temporary starts at the target's mode (never broader, so a private file is never
-briefly world-readable), and its name is recognized by the walk, which hides
-in-flight staging files from `ls`/`grep`. Updates carry the snapshot length and digest and re-check them
-immediately before commit; that is a best-effort external-writer check, because
-the final check and the rename are not one atomic compare-and-rename. Existing
-permission bits are preserved, while Linux ownership, extended attributes and
-hard links are not. Non-Linux uses the same staged shape under the legacy
-operation gate — the same mode and naming policy, implemented by the path
-backend in `src/staging.rs` — preserving the file mode and rejecting symlink or
-special-file targets by pathname checks; it does not have Linux's
-descriptor-rooted compare-before-rename guarantee.
-
-`ls` and `grep` collect at most `MAX_LIST_ENTRIES` / `MAX_GREP_FILES` matches
-before sorting, so on a tree larger than that bound the result is a correct but
-arbitrary subset of the collected matches, not a global path-order prefix or
-top-N. Those bounds limit collected results, not traversal: a pattern or filter
-that matches nothing can still walk the tree the caller named.
+`ls`, `find` and `grep` bound traversal separately from output. A page can
+be incomplete even if no matches were returned. Filtering never grants
+access to a path or imports ignore files above a requested directory.
 
 ## Binary MCP content
 

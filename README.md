@@ -144,10 +144,12 @@ If **Create MCP App** is unavailable, enable **Developer mode** under **Settings
 The tools ChatGPT discovers follow dotlink's local permissions:
 
 ~~~text
-read-only      ls, grep, read, bread
-write          + write, bwrite
-read + write   + edit, patch, bedit
-shell          + bash/powershell + durable job controls
+read           ls, find, grep, read, bread
+write          write, bwrite, mv, rm
+read and write cp (read source, write destination)
+overlapping rw edit, patch, bedit
+shell          + bash (Unix) or pwsh/powershell (Windows), plus jobs_send
+any of these   + batch, jobs_list, jobs_get, jobs_read, jobs_ack, jobs_cancel
 ~~~
 
 Never paste a Runtime or Admin API key into ChatGPT. ChatGPT only needs the `tunnel_...` ID.
@@ -314,9 +316,10 @@ Capabilities are independent: `--allow-read`, `--allow-write`, `--allow-rw`, `--
 ### Filesystem policy
 
 ~~~text
-ls / grep / read / bread      require read
-write / bwrite                require write
-edit / patch / bedit          require read + write
+ls / find / grep / read / bread   require read
+write / bwrite / mv / rm          require write
+cp                                requires read source + write destination
+edit / patch / bedit              require overlapping read + write
 ~~~
 
 Targets are canonicalized before checks; create targets canonicalize their nearest existing ancestor, preventing symlink escapes. The advertised MCP tool list is permission-aware, so unavailable write/shell tools are omitted rather than merely rejected later. Detailed tool, paging, mutation, replay, and platform invariants live in [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
@@ -386,7 +389,7 @@ The Runtime key is stored separately from JSONC config and follows the selected 
 
 When OpenAI transport is disabled for a profile, that profile does not require a runtime key. To run against files locally without joining a configured tunnel, use `dotlink --stdio --no-tunnel`; this one-run override is resolved before reading OpenAI credentials and does not change the saved profile.
 
-Shell execution is durable: if a `bash`/`powershell` call cannot return its complete result inside the tunnel response window, the same execution continues behind a job/task handle instead of being restarted. The shell tool surface includes explicit background start, status, output paging, acknowledgement, and cancellation controls. See [Architecture](docs/ARCHITECTURE.md) for the transport and replay model.
+Shell execution is durable: if a shell call cannot return its complete result inside the tunnel response window, the same execution continues behind a job/task handle instead of being restarted. Set `background: true` on the shell tool or `batch` to get a Job reference immediately. See [Architecture](docs/ARCHITECTURE.md) for the transport and replay model.
 
 ### Automatic tunnel recovery
 
@@ -691,12 +694,12 @@ AW Remote Start issuance is a separate, narrower capability than ordinary MCP OA
 Usually not. dotlink is local and answers every tool call; a stuck conversation is normally the hosted client ending its own turn.
 
 - ChatGPT decides how long one turn may run and can abort it or drop the reply — the UI then looks frozen or stops updating, and dotlink cannot extend that budget.
-- Long `bash`/`powershell` runs continue behind a job handle instead of being cut to the transport deadline, so a turn that ends mid-build leaves the work running rather than losing it.
+- Long shell runs continue behind a job handle instead of being cut to the transport deadline, so a turn that ends mid-build leaves the work running rather than losing it.
 
 Those measures reduce it; they do not remove it. When it happens:
 
 1. Stop the turn and refresh the ChatGPT page (or reopen the conversation).
-2. Ask it to continue. `job_list` finds a run that was still in flight, and `job_get` / `job_output` return its status and output.
+2. Ask it to continue. Use `jobs_list` to recover an exposed Job's reference, then pass it as `ref` to `jobs_get` for status or `jobs_read` for output.
 
 ## NixOS service
 

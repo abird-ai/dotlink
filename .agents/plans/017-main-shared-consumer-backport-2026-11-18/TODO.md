@@ -393,6 +393,21 @@ a reproduced regression.
       removed; dotlink consumes the corrected shared
       `ProcessTerminal::status()` directly from the published AW pin.
 
+### Local Job follow-up — 2026-12-27
+
+- [x] `c840dc4`: signed immediate `jobs_read` tails for Process, Graph
+      nodes and Graph results. Absolute offsets and contiguous ACK rules
+      still apply. Positive waits require a non-negative offset.
+- [x] `db6eea9`: hosted shell and Batch replay keep the original timestamp, handoff
+      and protocol shape through settlement or a changed input parent.
+      Foreground Batch receives the authenticated wait budget. Unknown
+      synchronous outcomes remain listed after delivery.
+- [x] Linux working tree with the existing Job changes: ordinary and
+      `DOTLINK_TEST_BWRAP=1` runs each passed 716 unit and 44 integration
+      tests; one opt-in differential ignored. Formatting,
+      strict all-target Clippy, Alejandra and Markdown passed. Loopback only;
+      no live tunnel, process-restart or non-Linux evidence.
+
 ### Job baseline outside the mount scope
 
 - [ ] Reconcile the existing Job changes separately. With unrelated edits

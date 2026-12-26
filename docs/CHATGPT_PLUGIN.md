@@ -31,10 +31,12 @@ If **Create MCP App** is unavailable, enable **Developer mode** under **Settings
 The tool list is permission-dependent:
 
 ```text
-default        ls, grep, read, bread
-write grant    + write, bwrite
-read+write     + edit, patch, bedit
-shell          + bash (Unix) / powershell (Windows)
+read           ls, find, grep, read, bread
+write          write, bwrite, mv, rm
+read and write cp (read source, write destination)
+overlapping rw edit, patch, bedit
+shell          + bash (Unix) or pwsh/powershell (Windows), plus jobs_send
+any of these   + batch, jobs_list, jobs_get, jobs_read, jobs_ack, jobs_cancel
 ```
 
 Inspect the exact local surface at any time:
