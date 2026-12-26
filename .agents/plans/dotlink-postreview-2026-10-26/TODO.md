@@ -47,4 +47,4 @@ None.
 - [x] Live OAuth failed-store recovery plus one successful concurrent redemption
 - [x] Stdio binary NUL tests across text and binary tool families
 - [!] Native Windows/macOS execution — requires native platform runners
-- [!] Nested Bubblewrap smoke — procfs mount unavailable via connector
+- [x] Linux Bubblewrap runtime smoke — `31c4959`, [trusted launcher checks](../017-main-shared-consumer-backport-2026-11-18/TODO.md#trusted-launcher-verification--2026-12-27). Native gates remain separate.

@@ -290,8 +290,8 @@ Implementation and verification live there.
 - [x] Full dotlink v0.17.x semantic equivalence gate through local release
       0.17.5: final main **701/0/1**, integrations **42/42**, strict Rust/static
       gates green, real NixOS flake module check green, and executable Linux
-      native gates green. Trusted-selector Bubblewrap runtime smoke is connector-
-      gated; Windows/macOS runtime/deployment validation remains external.
+      native gates green. The connector blocked nested Bubblewrap then;
+      see the later trusted launcher verification below.
 - [x] Initial pre-commit review removed one unnecessary token-checked heartbeat
       `expect` and archived stale handoff material. Signed D4-D7 implementation:
       `fa01e18e3bb023dfe1d60b8ed45fd0ce53bfc0f7`.
@@ -418,8 +418,23 @@ a reproduced regression.
       `a1c4fe8` (AW `f711e95c`). The working tree passes with the pre-existing
       Job changes. See the [consumer checks](../017-sandbox-consumer-deferred-2026-11-18/TODO.md).
 
+### Trusted launcher verification — 2026-12-27
+
+- [x] `31c4959`: exercise production interpreter and Bubblewrap preparation
+      instead of synthetic launcher trust. Keep the output-ceiling test
+      independent of Bash; inspect the platform's exact shell tool name
+      separately. Unix descendant checks require a real child to start and
+      verify its delayed write never reaches the granted directory.
+- [x] Linux working tree, `cargo test --locked --all-features --no-fail-fast`
+      ordinary and with `DOTLINK_TEST_BWRAP=1`: each 716 unit + 44 integration
+      passed, one differential ignored. Nested Bubblewrap 0.12.0 used the
+      build-pinned Nix executable. Checked RO/RW, denied and protected paths,
+      cache grants, source replacement and managed descendants. Formatting,
+      strict all-target/all-feature Clippy, Alejandra and Markdown passed.
+      This supersedes the connector's procfs limitation for these tests,
+      not the native-platform, hardware or stronger containment gates.
+
 ### Remaining external / deferred boundaries
 
-- [ ] Native Windows Job Object and macOS runtime/deployment validation remain
-      external to this L5 Linux checkpoint.
-- [ ] Trusted-selector Bubblewrap runtime smoke remains host-gated.
+- [!] Native Windows Job Object and macOS runtime/deployment validation remain
+      external to this Linux checkpoint.

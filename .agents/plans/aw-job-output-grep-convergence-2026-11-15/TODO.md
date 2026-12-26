@@ -2,14 +2,19 @@
 
 Base dotlink: `5c610279dfd266d33712ad5732e53ca489147ca3`
 AW initial pin: `0a6c6a0bea07a3886c4dc8be4f423eec3ea3c134`
-Current reviewed AW pin: `7e6fe20a95640e32610819ce94b61a121e165dea`
+B6 checkpoint AW pin: `7e6fe20a95640e32610819ce94b61a121e165dea`
 Dependency: [AW plan](../../../../aw/.agents/plans/ai-native-tool-output-grep-2026-11-15/README.md).
 
-## Committed
+## Committed and published
 
 - [x] `d0a392234e918bd4ec9f0fbd7ab6fe771e1eb696` — `Adopt reviewed AW Job output runtime`: commits the qualified pre-pin Job/MCP corrections, repins all three shared AW dependencies and lock entries to `be6d48db552fd44b9dd85364cd8734454109ce68`, preserves exact Task/replay ownership fences, adds the required grep-cap compatibility fields, and makes shared `journal_unknown` dominate dotlink Graph completion projection.
 
-## Open
+- [x] `4f343c3` landed D1–D4 on AW `beef1bc`; `5381729` landed B6 on
+      `7e6fe20`. Historical worktree notes below are not current blockers.
+      [Later receipt and tail fixes](../017-main-shared-consumer-backport-2026-11-18/TODO.md#local-job-follow-up--2026-12-27)
+      do not change the original qualification totals.
+
+## Completed scope
 
 - [x] D0. AW A–G shared checkpoint qualified; signed implementation pin `be6d48db552fd44b9dd85364cd8734454109ce68` is published and all three dotlink AW dependencies/lock entries are repinned to it.
 - [x] D1. Dotlink MCP Job get/read/ack adapters use AW native tail/range/finish APIs. Shared `jobs_read`, Through-ACK, omitted-offset terminal Finish, and aggregate `jobs_get.tail` now delegate to AW with no second shared delivery watermark.
@@ -275,7 +280,7 @@ Dependency: [AW plan](../../../../aw/.agents/plans/ai-native-tool-output-grep-20
 ## Tests and verification
 
 - [x] Default `jobs_get` 512 aggregate (256/256 and unused redistribution), explicit 0/1024, running/settled/Graph node/root and no implicit ACK.
-- [x] Shared read + raw continuation, prefix vs terminal Finish, canonical native-Task lease, unknown/revoke and no premature Task cleanup; broader D3 transport/consumer retirement remains separately partial above.
+- [x] Shared read + raw continuation, prefix vs terminal Finish, canonical native-Task lease, unknown/revoke and no premature Task cleanup. D3 retirement is covered in the completed scope above.
 - [x] End-to-end grep direct-file/directory + Graph, context 0/8/128/129, output/incomplete/pagination.
 - [x] All-feature Rust/integration/strict Clippy/formatting are green through D4;
   Nix, native Bubblewrap and targeted hardware/security qualification are also

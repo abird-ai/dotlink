@@ -61,4 +61,4 @@ None.
 - [x] Manual isolated CLI smoke — profile edits preserve inactive key generation, local startup works
 - [!] Windows/macOS native tests — require native CI runners, not available through this Linux connector
 - [!] Windows cross-build — Nix dependencies/toolchains not ready locally; prior attempts timed out
-- [!] Bubblewrap runtime smoke — connector cannot mount procfs inside nested sandbox (`Operation not permitted`)
+- [x] Linux Bubblewrap runtime smoke — `31c4959`, [trusted launcher checks](../017-main-shared-consumer-backport-2026-11-18/TODO.md#trusted-launcher-verification--2026-12-27). Native gates remain separate.

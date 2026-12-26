@@ -42,4 +42,4 @@ None.
   400 without consuming the persisted valid refresh token
 - [x] Isolated CLI smoke: profile management, key selector, private XDG dirs
 - [!] Windows/macOS native CI — requires platform runners unavailable here
-- [!] Bubblewrap mount smoke — nested procfs mount denied in connector sandbox
+- [x] Linux Bubblewrap runtime smoke — `31c4959`, [trusted launcher checks](../017-main-shared-consumer-backport-2026-11-18/TODO.md#trusted-launcher-verification--2026-12-27). Native gates remain separate.

@@ -41,4 +41,4 @@ None.
 - [x] End-to-end live OAuth: old password works before rotation, new password works afterward, old password is refused; removed profile fails closed
 - [x] Isolated CLI startup: inactive unreadable key ignored, env/file overrides win over missing saved key
 - [!] Native Windows/macOS execution — requires platform runners
-- [!] Bubblewrap runtime smoke — nested procfs mount unavailable via connector
+- [x] Linux Bubblewrap runtime smoke — `31c4959`, [trusted launcher checks](../017-main-shared-consumer-backport-2026-11-18/TODO.md#trusted-launcher-verification--2026-12-27). Native gates remain separate.

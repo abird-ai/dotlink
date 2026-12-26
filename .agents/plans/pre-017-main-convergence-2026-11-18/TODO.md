@@ -5,6 +5,15 @@ Canonical shared design: `../../../../aw/.agents/plans/pre-017-shared-convergenc
 Shared audit: `../../../../aw/.agents/plans/pre-017-shared-convergence-2026-11-18/AUDIT.md`
 Reference release range: `84cd9b7..3317429` (55 commits, before v0.17.0 release commit)
 
+## Committed
+
+- `4f60bc3` consumed published AW `792f0b38` in the manifest and all three
+  AW lock entries. A–F below describe that checkpoint, not current defaults.
+- The [later consumer](../017-main-shared-consumer-backport-2026-11-18/TODO.md)
+  owns the capped 35-minute horizon and 25-minute checkpoint. Uncapped
+  surfaces omit that guidance. Signed tails and hosted receipt recovery
+  are covered by `c840dc4` and `db6eea9`.
+
 ## A. Preconditions
 
 - [x] Freeze the cutoff immediately before the v0.17.0 release commit.
@@ -136,10 +145,8 @@ Reference release range: `84cd9b7..3317429` (55 commits, before v0.17.0 release 
 - [x] **Pre-v0.17 convergence wave complete.** No v0.17.x implementation was
       included in this checkpoint.
 
-## G. Deferred
+## G. Outside this checkpoint
 
-- [ ] v0.17.2 generic mounts/config v13.
-- [ ] post-v0.17.3 signal/stop provenance.
-- [ ] any v0.17.x release/version/tag/deploy action.
-
-Do not begin G until A-F are complete.
+- Later work: [mounts/v13](../017-sandbox-consumer-deferred-2026-11-18/TODO.md)
+  at `a1c4fe8`; Process control at `648519a` and `85ceccc`.
+- Release, version, tag and deployment actions require separate approval.
