@@ -513,6 +513,43 @@ fn stdio_jobs_read_one_byte_page_has_independent_response_envelope() {
     assert_eq!(zero["result"]["isError"], true, "{zero}");
     assert!(text_of(&zero).contains("within 1..="), "{zero}");
 
+    let aggregate = probe.request(&call_request(
+        44,
+        "jobs_read",
+        json!({"ref":job_ref,"offset":-8,"limit":2}),
+    ));
+    assert_receipt_ts(&aggregate);
+    let aggregate: Value = serde_json::from_str(text_of(&aggregate)).unwrap();
+    assert_eq!(
+        aggregate["offset"].as_u64().unwrap() + 2,
+        aggregate["stored_bytes"]
+    );
+    assert_eq!(aggregate["next_offset"], aggregate["stored_bytes"]);
+
+    let tail = probe.request(&call_request(
+        41,
+        "jobs_read",
+        json!({"ref":node_ref,"view":"result","offset":-3,"limit":3,"wait_ms":0}),
+    ));
+    assert_receipt_ts(&tail);
+    let tail: Value = serde_json::from_str(text_of(&tail)).unwrap();
+    assert_eq!(tail["data"], "def", "{tail}");
+    assert_eq!(tail["next_offset"], tail["stored_bytes"]);
+    assert_eq!(tail["offset"].as_u64().unwrap() + 3, tail["next_offset"]);
+    let gap = probe.request(&call_request(
+        42,
+        "jobs_ack",
+        json!({"ref":node_ref,"view":"result","offset":tail["next_offset"]}),
+    ));
+    assert_eq!(gap["result"]["isError"], true, "{gap}");
+    let wait = probe.request(&call_request(
+        43,
+        "jobs_read",
+        json!({"ref":node_ref,"offset":-3,"wait_ms":1}),
+    ));
+    assert_eq!(wait["result"]["isError"], true, "{wait}");
+    assert!(text_of(&wait).contains("immediate tail snapshot"), "{wait}");
+
     let page = probe.request(&call_request(
         4,
         "jobs_read",

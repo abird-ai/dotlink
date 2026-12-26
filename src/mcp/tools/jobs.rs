@@ -417,7 +417,7 @@ struct JobsReadArgs {
     #[serde(default)]
     view: Option<ReadView>,
     #[serde(default)]
-    offset: Option<u64>,
+    offset: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -821,11 +821,10 @@ impl LocalMachine {
         Parameters(args): Parameters<JobsReadArgs>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        if args.wait_ms.unwrap_or(0) > DOTLINK_JOB_PROFILE.read_wait_max_ms {
-            return tool_error(format!(
-                "jobs_read wait_ms exceeds {}",
-                DOTLINK_JOB_PROFILE.read_wait_max_ms
-            ));
+        let offset = args.offset.unwrap_or(0);
+        // Reject invalid intent before a transport deadline can reduce the wait.
+        if let Err(error) = crate::jobs::validate_read_wait(offset, args.wait_ms.unwrap_or(0)) {
+            return tool_error(error);
         }
         let reference = match parse_ref(&args.reference) {
             Ok(reference) => reference,
@@ -857,7 +856,6 @@ impl LocalMachine {
             Some(response_ceiling) => response_ceiling,
             None => return tool_error("jobs_read response budget must be at least 1 byte"),
         };
-        let offset = args.offset.unwrap_or(0);
         let base64 = matches!(args.encoding, OutputEncoding::Base64);
         let wait_ms = bounded_wait_ms(
             args.wait_ms.unwrap_or(0),
@@ -1688,7 +1686,7 @@ mod tests {
     async fn finite_read_waits_for_new_bytes_and_eof_not_shell_revision() {
         let manager = crate::jobs::JobManager::new(std::time::Duration::from_secs(60)).unwrap();
         let (job, writers) = running_shared_process(&manager);
-        let request = |offset: u64| crate::jobs::OutputPageRequest {
+        let request = |offset: i64| crate::jobs::OutputPageRequest {
             node: None,
             stream: Some(crate::jobs::JobOutputStream::Stdout),
             offset,
@@ -1717,6 +1715,16 @@ mod tests {
         assert_eq!(first["data"], "first", "{first}");
         assert_eq!(first["next_offset"], 5);
         assert_eq!(first["complete"], false, "first bytes precede writer EOF");
+        let mut tail = request(i64::MIN);
+        tail.requested_bytes = raw(2);
+        let page = manager
+            .output_node_page_wait(&job.id, tail, 0)
+            .await
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["data"], "st");
+        assert_eq!(page["offset"], 3);
+        assert_eq!(page["complete"], false);
 
         // Job/status revisions are irrelevant to byte availability. With no
         // new bytes and no EOF, the read waits until its own short deadline.

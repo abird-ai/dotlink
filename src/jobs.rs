@@ -37,7 +37,7 @@ use aw_tools::filesystem::{
     job_manager::{
         JobManager as SharedJobManager, Limits as SharedJobLimits, NodePlan as SharedNodePlan,
         NodePolicy as SharedNodePolicy, OutputAck as SharedOutputAck,
-        OutputOwner as SharedOutputOwner, OutputStream as SharedOutputStream,
+        OutputOwner as SharedOutputOwner, OutputPosition, OutputStream as SharedOutputStream,
         OutputWriter as SharedOutputWriter, RuntimeAdmission as SharedRuntimeAdmission,
         SemanticBudget as SharedSemanticBudget, ShellOutputFiles as SharedShellOutputFiles,
         Snapshot as SharedSnapshot, StartRequest as SharedStartRequest, plan_graph,
@@ -2025,10 +2025,35 @@ pub(crate) enum JobOutputStream {
 pub(crate) struct OutputPageRequest {
     pub node: Option<usize>,
     pub stream: Option<JobOutputStream>,
-    pub offset: u64,
+    pub offset: i64,
     pub requested_bytes: RawPageBytes,
     pub response_ceiling: SerializedResultBytes,
     pub base64: bool,
+}
+
+// Legacy files and synthesized Graph results are already frozen snapshots.
+// Shared spools resolve Tail while holding the output lock instead.
+fn snapshot_offset(offset: i64, retained: u64, page: RawPageBytes) -> u64 {
+    if offset < 0 {
+        retained.saturating_sub(offset.unsigned_abs().min(page.get() as u64))
+    } else {
+        offset as u64
+    }
+}
+
+pub(crate) fn validate_read_wait(offset: i64, wait_ms: u64) -> JobResult<()> {
+    if offset < 0 && wait_ms != 0 {
+        return Err(JobError::Unknown(
+            "negative-offset jobs_read is an immediate tail snapshot".into(),
+        ));
+    }
+    if wait_ms > DOTLINK_JOB_PROFILE.read_wait_max_ms {
+        return Err(JobError::Unknown(format!(
+            "jobs_read wait_ms exceeds {}",
+            DOTLINK_JOB_PROFILE.read_wait_max_ms
+        )));
+    }
+    Ok(())
 }
 
 impl JobOutputStream {
@@ -4580,7 +4605,7 @@ impl JobManager {
         &self,
         id: &str,
         stream: JobStream,
-        offset: u64,
+        offset: i64,
         requested_bytes: RawPageBytes,
         response_ceiling: SerializedResultBytes,
         base64: bool,
@@ -4597,7 +4622,7 @@ impl JobManager {
                 _lease: JobReadLease,
             },
         }
-        let source = {
+        let (source, offset) = {
             let mut state = self.inner.state.lock().expect("job manager lock");
             let entry = state
                 .available_mut(id)
@@ -4615,13 +4640,14 @@ impl JobManager {
                     |_| owner_projection.retained,
                 )
             };
+            let offset = snapshot_offset(offset, mirrored_stored, requested_bytes);
+            if offset > mirrored_stored {
+                return Err(JobError::Internal(anyhow!(
+                    "job {id} {} offset {offset} is beyond stored output ({mirrored_stored} bytes)",
+                    stream.label()
+                )));
+            }
             if owner_projection.released {
-                if offset > mirrored_stored {
-                    return Err(JobError::Internal(anyhow!(
-                        "job {id} {} offset {offset} is beyond stored output ({mirrored_stored} bytes)",
-                        stream.label()
-                    )));
-                }
                 if offset == mirrored_stored {
                     return OutputPageRender {
                         id,
@@ -4646,19 +4672,13 @@ impl JobManager {
                 inner: Arc::downgrade(&self.inner),
                 id: id.to_owned(),
             };
-            if let Some(shared) = entry.shared_job.as_ref() {
+            let source = if let Some(shared) = entry.shared_job.as_ref() {
                 Source::Shared {
                     manager: shared.manager.clone(),
                     terminal: entry.status().terminal(),
                     _lease: lease,
                 }
             } else {
-                if offset > mirrored_stored {
-                    return Err(JobError::Internal(anyhow!(
-                        "job {id} {} offset {offset} is beyond stored output ({mirrored_stored} bytes)",
-                        stream.label()
-                    )));
-                }
                 Source::Legacy {
                     snapshot: OutputSnapshot {
                         path: stream_path(entry, stream).to_path_buf(),
@@ -4670,7 +4690,8 @@ impl JobManager {
                     },
                     _lease: lease,
                 }
-            }
+            };
+            (source, offset)
         };
 
         let read_cap = requested_bytes.get();
@@ -5005,7 +5026,7 @@ impl JobManager {
     pub(crate) fn standalone_graph_result_page(
         &self,
         id: &str,
-        offset: u64,
+        offset: i64,
         requested_bytes: RawPageBytes,
         response_ceiling: SerializedResultBytes,
         base64: bool,
@@ -5039,6 +5060,7 @@ impl JobManager {
                 )
             })?;
         let bytes = rendered.as_bytes();
+        let offset = snapshot_offset(offset, bytes.len() as u64, requested_bytes);
         let start = usize::try_from(offset)
             .ok()
             .filter(|offset| *offset <= bytes.len())
@@ -5071,18 +5093,13 @@ impl JobManager {
     pub(crate) async fn standalone_graph_result_page_wait(
         &self,
         id: &str,
-        offset: u64,
+        offset: i64,
         requested_bytes: RawPageBytes,
         response_ceiling: SerializedResultBytes,
         base64: bool,
         wait_ms: u64,
     ) -> JobResult<String> {
-        if wait_ms > DOTLINK_JOB_PROFILE.read_wait_max_ms {
-            return Err(JobError::Unknown(format!(
-                "jobs_read wait_ms exceeds {}",
-                DOTLINK_JOB_PROFILE.read_wait_max_ms
-            )));
-        }
+        validate_read_wait(offset, wait_ms)?;
         if wait_ms == 0 {
             return self.standalone_graph_result_page(
                 id,
@@ -5154,12 +5171,7 @@ impl JobManager {
         request: OutputPageRequest,
         wait_ms: u64,
     ) -> JobResult<String> {
-        if wait_ms > DOTLINK_JOB_PROFILE.read_wait_max_ms {
-            return Err(JobError::Unknown(format!(
-                "jobs_read wait_ms exceeds {}",
-                DOTLINK_JOB_PROFILE.read_wait_max_ms
-            )));
-        }
+        validate_read_wait(request.offset, wait_ms)?;
         if wait_ms == 0 {
             return self.output_node_page(id, request);
         }
@@ -5180,7 +5192,12 @@ impl JobManager {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if self.standalone_output_ready(id, request.node, request.stream, request.offset)? {
+            if self.standalone_output_ready(
+                id,
+                request.node,
+                request.stream,
+                request.offset as u64,
+            )? {
                 return self.output_node_page(id, request);
             }
             if TokioInstant::now() >= deadline {
@@ -5252,14 +5269,16 @@ impl JobManager {
                 )));
             }
         };
-        let (summary, writer_finished) = match manager.output_summary(
-            id,
-            coordinate,
-            selected.shared(),
-        ) {
+        let position = if offset < 0 {
+            OutputPosition::Tail(offset.unsigned_abs())
+        } else {
+            OutputPosition::Absolute(offset as u64)
+        };
+        let (summary, _) = match manager.output_summary(id, coordinate, selected.shared()) {
             Ok(value) => value,
             Err(aw_tools::filesystem::job_manager::Error::OutputReleased) => {
-                if offset == owner_state.through {
+                if position == OutputPosition::Absolute(owner_state.through) {
+                    let offset = owner_state.through;
                     return OutputPageRender {
                         id,
                         node: Some(coordinate),
@@ -5286,7 +5305,7 @@ impl JobManager {
                 )));
             }
         };
-        if offset > summary.retained_bytes {
+        if matches!(position, OutputPosition::Absolute(n) if n > summary.retained_bytes) {
             return Err(JobError::Unknown(format!(
                 "job {id} node {coordinate} {} offset {offset} exceeds retained output {}",
                 selected.label(),
@@ -5294,12 +5313,12 @@ impl JobManager {
             )));
         }
         let page = manager
-            .output_page_for_owner(
+            .output_page_for_owner_at(
                 id,
                 coordinate,
                 selected.shared(),
                 owner,
-                offset,
+                position,
                 requested_bytes.get(),
             )
             .map_err(|error| {
@@ -5310,7 +5329,7 @@ impl JobManager {
             })?;
         let snapshot = OutputSnapshot {
             path: PathBuf::new(),
-            terminal: writer_finished,
+            terminal: page.writer_finished,
             stored: page.retained_bytes,
             total: Some(page.total_bytes),
             truncated: page.truncated,
@@ -5320,7 +5339,7 @@ impl JobManager {
             id,
             node: Some(coordinate),
             stream: selected.label(),
-            offset,
+            offset: page.offset,
             stored_bytes: snapshot.stored,
             total_bytes: snapshot.total,
             truncated: snapshot.truncated,
@@ -11620,10 +11639,10 @@ mod tests {
         assert_eq!(writers.stdout.append(&data).unwrap(), data.len());
         writers.stdout.finish().unwrap();
         writers.stderr.finish().unwrap();
-        let request = |offset, ceiling, base64| OutputPageRequest {
+        let request = |offset: u64, ceiling, base64| OutputPageRequest {
             node: None,
             stream: Some(JobOutputStream::Stdout),
-            offset,
+            offset: offset.try_into().unwrap(),
             requested_bytes: raw(data.len()),
             response_ceiling: serialized(ceiling),
             base64,
