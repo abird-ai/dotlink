@@ -47,6 +47,13 @@
         mode = "rw";
       }
     ];
+    mounts = [
+      {
+        source = "/home/alice/.cache/abird";
+        target = "/tmp/home/.cache/abird";
+        mode = "rw";
+      }
+    ];
     logging.verbosity = "tools";
     serialize = true;
   };
@@ -139,12 +146,14 @@
   systemd255 = atSystemdVersion "255.13";
   systemd257 = atSystemdVersion "257.9";
   systemd258 = atSystemdVersion "258.1";
+  profileMounts = "/home/alice/.cache/abird:/tmp/home/.cache/abird:rw,/home/alice/data:/tmp/home/data:ro";
   profileBacked = eval {
     services.dotlink = {
       enable = true;
       user = "alice";
       workingDirectory = "/home/alice/projects";
       profile = "work";
+      environment.DOTLINK_MOUNTS = profileMounts;
       extraGroups = ["kvm" "render" "video"];
       extraPackages = [pkgs.git];
     };
@@ -363,7 +372,7 @@
   managedUnitText = managed.config.systemd.units."dotlink.service".text;
   # The same writeText name and content hash to the same store path, so this is
   # exactly the source the unit stages; reading it needs no internal derivation.
-  managedSource = pkgs.writeText "dotlink-default.jsonc" (builtins.toJSON (managedSettings // {version = 12;}));
+  managedSource = pkgs.writeText "dotlink-default.jsonc" (builtins.toJSON (managedSettings // {version = 13;}));
   managedProfile = builtins.fromJSON (builtins.readFile managedSource);
 
   valid = cfg:
@@ -452,6 +461,8 @@
     # stay in the environment.
     (lib.any (cache: cache.kind == "cargo-registry" && cache.mode == "ro") managedProfile.caches)
     (lib.any (cache: cache.kind == "go-mod" && cache.mode == "rw") managedProfile.caches)
+    (managedProfile.mounts == managedSettings.mounts)
+    (!(managed.config.systemd.services.dotlink.environment ? DOTLINK_MOUNTS))
     (!(managed.config.systemd.services.dotlink.environment ? DOTLINK_ALLOW_KVM))
     (!(managed.config.systemd.services.dotlink.environment ? DOTLINK_SERIALIZE))
     (managed.config.systemd.services.dotlink.environment.DOTLINK_STDIO == "0")
@@ -488,6 +499,7 @@
     # explicit deployment options, because the module cannot read that profile.
     (valid profileBacked)
     (profileBacked.config.systemd.services.dotlink.environment.DOTLINK_PROFILE == "work")
+    (lib.hasInfix "DOTLINK_MOUNTS=${profileMounts}" profileBacked.config.systemd.units."dotlink.service".text)
     (!(profileBacked.config.systemd.services.dotlink.environment ? DOTLINK_CONFIG_FILE))
     (!(profileBacked.config.systemd.services.dotlink.serviceConfig ? RuntimeDirectory))
     (profileBacked.config.systemd.services.dotlink.serviceConfig.SupplementaryGroups == ["kvm" "render" "video"])

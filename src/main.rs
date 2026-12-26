@@ -29,7 +29,6 @@ mod windows_private;
 mod xdg;
 
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -37,6 +36,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use aw_tools::sandbox::{MountLayout, SandboxMountSpec, merge_mounts};
 use clap::{
     ArgAction, ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand,
     builder::styling::{AnsiColor, Styles},
@@ -53,13 +53,13 @@ use crate::{
     backoff::Backoff,
     controls::{RuntimeControl, RuntimeControls, StdioInterruptGuard},
     logging::{ColorMode, LogConfig},
-    mcp::{AccessSpec, LocalMachine, MachineConfig, PreparedMachine, SandboxCacheMount},
+    mcp::{AccessSpec, LocalMachine, MachineConfig, PreparedMachine},
     recovery::Recovery,
     setup::{
-        CacheKind, CacheMode, GpuVendor, PermissionConfig, ProfileBool, ProfileRuleKind,
-        SetupResult, TransportConfig, cache_grants_for_cli, create_profile, delete_profile,
-        edit_profile, list_profiles, load_or_setup, mutate_profile_rule, set_profile_bool,
-        show_profile, validate_ngrok_domain,
+        CacheKind, CacheMode, GpuVendor, MountGrant, PermissionConfig, ProfileBool,
+        ProfileRuleKind, SetupResult, TransportConfig, cache_grants_for_cli, create_profile,
+        delete_profile, edit_profile, list_profiles, load_or_setup, mutate_profile_rule,
+        set_profile_bool, show_profile, validate_ngrok_domain,
     },
     shutdown::Shutdown,
     supervisor::Supervisor,
@@ -341,6 +341,11 @@ struct Args {
     /// Allow specific detected developer caches into the shell sandbox.
     #[command(flatten)]
     cache_flags: CacheFlags,
+
+    /// Mount a host directory inside the sandboxed shell (repeatable).
+    #[arg(long = "mount", value_name = "SOURCE:TARGET[:ro|rw]", action = ArgAction::Append,
+        conflicts_with = "setup", help_heading = "Shell mounts")]
+    mounts: Vec<MountGrant>,
 
     /// Disable the shell sandbox. Requires --allow-all or --unrestricted.
     #[arg(long)]
@@ -887,6 +892,27 @@ fn next_runtime_restart_attempt(current: u32, reset_backoff: bool) -> u32 {
     }
 }
 
+/// Only the outer error belongs on the terminal; details stay in developer logs.
+fn runtime_restart_reason(error: &anyhow::Error) -> String {
+    let text = error.to_string();
+    let mut chars = text.chars();
+    let mut reason: String = chars
+        .by_ref()
+        .take(240)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if chars.next().is_some() {
+        reason.push('…');
+    }
+    reason
+}
+
 /// Runtime restart schedule: 1 s doubling to a 30 s cap, no jitter.
 const RUNTIME_RESTART_BACKOFF: Backoff = Backoff {
     base: Duration::from_secs(1),
@@ -1133,12 +1159,13 @@ async fn run_main(supervisor: &Supervisor) -> Result<()> {
                 tracing::warn!(
                     restart = runtime_restarts,
                     delay_secs = delay.as_secs(),
-                    "OpenAI transport remained unhealthy; restarting dotlink runtime"
+                    "runtime needs recovery; restarting dotlink runtime"
                 );
                 log.developer("runtime", format!("restart reason: {error:#}"));
                 tracing::debug!(%error, "runtime restart reason");
                 eprintln!(
-                    "\nOpenAI tunnel unhealthy — restarting dotlink runtime in {}s…",
+                    "\nruntime unhealthy ({}) — restarting dotlink runtime in {}s…",
+                    runtime_restart_reason(&error),
                     delay.as_secs()
                 );
 
@@ -1282,9 +1309,9 @@ fn oauth_profile_target(name: &str) -> Option<&str> {
     }
 }
 
-/// Inspection and setup modes never start transports, so their failures are
-/// ordinary command failures.
+/// Validate syntax even for inspection, without discovering or pinning sources.
 async fn run_one_shot(args: &Args, launch_dir: &Path, setup_color: bool) -> Result<()> {
+    MountEnvironment::read().map_err(recovery::config_failure)?;
     if args.setup {
         load_or_setup(
             true,
@@ -1317,9 +1344,69 @@ async fn run_one_shot(args: &Args, launch_dir: &Path, setup_color: bool) -> Resu
     Ok(())
 }
 
+/// Product-owned guest layout. Fixed services add their actual destinations
+/// and environment when the runtime takes its snapshot.
+fn mount_layout() -> MountLayout<'static> {
+    MountLayout {
+        reserved_env: &["HOME", "PATH", "TMPDIR", "USER", "LANG", "LC_ALL", "TERM"],
+        ..MountLayout::new(Path::new("/tmp/home"))
+    }
+}
+
+/// Capture both inputs once, before Job authority comparison or discovery.
+#[derive(Default, serde::Serialize)]
+struct MountEnvironment {
+    caches: Vec<(CacheKind, CacheMode)>,
+    mounts: Vec<MountGrant>,
+}
+
+impl MountEnvironment {
+    fn read() -> Result<Self> {
+        Ok(Self {
+            caches: setup::env_cache_requests()?,
+            mounts: setup::env_mount_grants()?,
+        })
+    }
+
+    async fn resolve(
+        &self,
+        args: &Args,
+        config: &setup::AppConfig,
+        sandboxed: bool,
+    ) -> Result<Vec<SandboxMountSpec>> {
+        let mut declarations = config.mounts.iter().chain(&self.mounts).chain(&args.mounts);
+        if !sandboxed {
+            if declarations.next().is_some() {
+                tracing::warn!("shell mounts are inactive: enable the sandboxed shell on Linux");
+            }
+            return Ok(Vec::new());
+        }
+        // Cache flags select kinds and modes, not a different target precedence.
+        let (mut caches, requests) =
+            setup::merge_cache_layers(&config.caches, &self.caches, &args.cache_flags.requested());
+        caches.extend(cache_grants_for_cli(&requests).await?);
+        let mut specs = Vec::with_capacity(caches.len());
+        for cache in caches {
+            if let Some(source) = cache.path.as_deref() {
+                let spec = cache.resolve(source).map_err(recovery::config_failure)?;
+                mount_layout()
+                    .validate_spec(&spec)
+                    .map_err(recovery::operator)?;
+                specs.push(spec);
+            }
+        }
+        Ok(merge_mounts(
+            specs
+                .into_iter()
+                .chain(declarations.map(MountGrant::resolve)),
+        ))
+    }
+}
+
 /// The runtime as determined by profile, environment, credentials and flags.
 struct RuntimePlan {
     setup: SetupResult,
+    mount_env: MountEnvironment,
     policy: Policy,
     transports: ActiveTransports,
 }
@@ -1348,6 +1435,7 @@ fn runtime_authority_intent(
     setup: &SetupResult,
     policy: &Policy,
     transports: &ActiveTransports,
+    mount_env: &MountEnvironment,
 ) -> Result<RuntimeAuthorityIntent> {
     let constraints = transports.constraints();
     let surface_policy = crate::limits::RuntimeSurfacePolicy::from_sync_hold(constraints.sync_hold);
@@ -1367,8 +1455,13 @@ fn runtime_authority_intent(
         "max_output_bytes": setup.config.max_output_bytes,
         "max_read_bytes": setup.config.max_read_bytes,
         "max_write_bytes": setup.config.max_write_bytes,
-        "saved_caches": setup.config.caches,
-        "cli_caches": args.cache_flags.requested(),
+        "shell_mounts": policy.sandbox_shell.then(|| serde_json::json!({
+            "saved_caches": setup.config.caches,
+            "cli_caches": args.cache_flags.requested(),
+            "profile": setup.config.mounts,
+            "environment": mount_env,
+            "cli": args.mounts,
+        })),
         "protected_paths": setup.protected_paths,
         "transport_constraints": {
             "task_result_budget": constraints.task_result_budget,
@@ -1450,9 +1543,7 @@ async fn plan_runtime(
     }
 
     let policy = Policy::from_args(args, launch_dir.to_path_buf(), &setup.config.permissions)?;
-    // Validate the environment cache list here: its only consumer is the
-    // sandboxed shell, but a typo must fail closed even when that shell is off.
-    setup::env_cache_requests()?;
+    let mount_env = MountEnvironment::read()?;
 
     let local_transports = resolve_local_transports(args, &setup.config.transports)?;
 
@@ -1537,6 +1628,7 @@ async fn plan_runtime(
 
     Ok(Some(RuntimePlan {
         setup,
+        mount_env,
         policy,
         transports,
     }))
@@ -1551,6 +1643,7 @@ async fn prepare_runtime(
 ) -> Result<(ActiveTransports, LocalMachine)> {
     let RuntimePlan {
         setup,
+        mount_env,
         policy,
         mut transports,
     } = plan;
@@ -1559,43 +1652,13 @@ async fn prepare_runtime(
     // its failures restart by default. Resolve/pin machine authority once into a
     // PreparedMachine; the fingerprint and final LocalMachine consume that exact
     // snapshot instead of independently traversing the same pathnames.
-    let mut cache_mounts = Vec::new();
-    let mut shell_env = BTreeMap::new();
     #[cfg(target_os = "linux")]
     let mut host_shell = host_services::HostShell::prepare(policy.host_access)?;
     #[cfg(target_os = "linux")]
     hardware::add_to_shell(&mut host_shell, policy.allow_kvm, &policy.allow_gpu)?;
-    if policy.allow_shell && policy.sandbox_shell {
-        // Saved grants with an explicit path are used as written. Path-less
-        // saved grants are requests for discovery, so they join the environment
-        // and CLI layers and are resolved together, later layers winning.
-        let (mut caches, requests) = setup::merge_cache_layers(
-            &setup.config.caches,
-            &setup::env_cache_requests()?,
-            &args.cache_flags.requested(),
-        );
-        for override_cache in cache_grants_for_cli(&requests).await? {
-            caches.retain(|saved| saved.kind != override_cache.kind);
-            caches.push(override_cache);
-        }
-        for cache in &caches {
-            let Some(source) = cache.path.as_ref() else {
-                continue;
-            };
-            if !source.is_dir() {
-                continue;
-            }
-            let target = cache.sandbox_path(source)?;
-            if let Some((name, value)) = cache.shell_env(&target) {
-                shell_env.insert(name, value);
-            }
-            cache_mounts.push(SandboxCacheMount {
-                source: source.clone(),
-                target,
-                writable: cache.mode.writable(),
-            });
-        }
-    }
+    let mounts = mount_env
+        .resolve(args, &setup.config, policy.sandbox_shell)
+        .await?;
 
     let constraints = transports.constraints();
     let surface_policy = crate::limits::RuntimeSurfacePolicy::from_sync_hold(constraints.sync_hold);
@@ -1624,8 +1687,7 @@ async fn prepare_runtime(
             deny_write_roots: policy.deny_write_roots.clone(),
             unrestricted_fs: policy.unrestricted_fs,
         },
-        cache_mounts,
-        shell_env: shell_env.into_iter().collect(),
+        mounts,
         #[cfg(target_os = "linux")]
         host_shell,
         log: log.clone(),
@@ -1738,7 +1800,13 @@ async fn run_runtime(
     let Some(plan) = planned.map_err(recovery::config_failure)? else {
         return Ok(RuntimeOutcome::Exit);
     };
-    let intent = runtime_authority_intent(args, &plan.setup, &plan.policy, &plan.transports)?;
+    let intent = runtime_authority_intent(
+        args,
+        &plan.setup,
+        &plan.policy,
+        &plan.transports,
+        &plan.mount_env,
+    )?;
     if jobs
         .as_ref()
         .is_some_and(|existing| !existing.bind_intent(intent.job_session))
@@ -2148,6 +2216,97 @@ mod tests {
         Some("127.0.0.1:3000".parse().unwrap())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mount_layers_replace_the_whole_grant_without_enabling_shell() {
+        use aw_tools::sandbox::{MountAccess, MountRequirement};
+
+        let args = Args::try_parse_from([
+            "dotlink",
+            "--mount",
+            "/first:/tmp/home/tool:rw",
+            "--mount",
+            "/last:/tmp/home/tool",
+        ])
+        .unwrap();
+        for flags in [
+            vec!["dotlink", "--mount", "bad"],
+            vec!["dotlink", "--setup", "--mount", "/first:/tmp/home/tool"],
+        ] {
+            assert_eq!(Args::try_parse_from(flags).unwrap_err().exit_code(), 2);
+        }
+        let config: setup::AppConfig = serde_json::from_value(serde_json::json!({
+            "version": 13,
+            "permissions": { "default_allow": true },
+            "caches": [{ "kind": "npm", "path": "/missing-cache", "mode": "rw" }],
+            "mounts": [
+                {"source": "/profile", "target": "/tmp/home/.npm", "env": {"FROM_PROFILE": "1"}},
+                {"source": "/second", "target": "/tmp/home/tool", "env": {"OLD": "1"}}
+            ],
+        }))
+        .unwrap();
+        let env = MountEnvironment {
+            mounts: vec!["/environment:/tmp/home/tool:rw".parse().unwrap()],
+            ..Default::default()
+        };
+        let policy = Policy::from_args(&args, std::env::temp_dir(), &config.permissions).unwrap();
+        assert!(!policy.allow_shell);
+        assert!(
+            env.resolve(&args, &config, policy.sandbox_shell)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let active = env.resolve(&args, &config, true).await.unwrap();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0], config.mounts[0].resolve());
+        assert_eq!(active[1], args.mounts[1].resolve());
+        assert_eq!(active[1].requirement, MountRequirement::Required);
+        assert_eq!(active[1].access, MountAccess::ReadOnly);
+        assert!(active[1].env.is_empty());
+
+        let bare = Args::try_parse_from(["dotlink"]).unwrap();
+        let layers = env.resolve(&bare, &config, true).await.unwrap();
+        assert_eq!(layers[1], env.mounts[0].resolve());
+        let setup = SetupResult {
+            config,
+            new_tunnel: false,
+            protected_paths: Vec::new(),
+        };
+        let transports = ActiveTransports {
+            openai: None,
+            stdio: true,
+            http: None,
+        };
+        let intent = |args: &Args, policy: &Policy, env: &MountEnvironment| {
+            runtime_authority_intent(args, &setup, policy, &transports, env).unwrap()
+        };
+        assert_eq!(
+            intent(&bare, &policy, &env),
+            intent(&args, &policy, &MountEnvironment::default())
+        );
+        let mut policy = policy;
+        policy.allow_shell = true;
+        policy.sandbox_shell = true;
+        let original = intent(&bare, &policy, &env);
+        assert_ne!(original.execution, intent(&args, &policy, &env).execution);
+        assert_ne!(
+            original.job_session,
+            intent(&bare, &policy, &MountEnvironment::default()).job_session
+        );
+    }
+
+    #[test]
+    fn runtime_restart_reason_is_bounded_and_single_line() {
+        let error =
+            anyhow!("inner").context(format!("mount\n\u{1b}\u{2028}\u{2029}{}", "é".repeat(260)));
+        let reason = runtime_restart_reason(&error);
+        assert_eq!(
+            reason,
+            format!("mount{}{}…", "\u{fffd}".repeat(4), "é".repeat(231))
+        );
+    }
+
     #[test]
     fn shell_timeout_ceiling_participates_in_job_authority_intent() {
         let temp = tempfile::tempdir().unwrap();
@@ -2170,15 +2329,27 @@ mod tests {
             stdio: true,
             http: None,
         };
-        let before = runtime_authority_intent(&args, &setup, &policy, &transports)
-            .unwrap()
-            .execution;
+        let before = runtime_authority_intent(
+            &args,
+            &setup,
+            &policy,
+            &transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap()
+        .execution;
 
         let mut changed = setup;
         changed.config.max_shell_timeout_secs = 61;
-        let after = runtime_authority_intent(&args, &changed, &policy, &transports)
-            .unwrap()
-            .execution;
+        let after = runtime_authority_intent(
+            &args,
+            &changed,
+            &policy,
+            &transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap()
+        .execution;
         assert_ne!(
             before, after,
             "execution-lifetime policy changes must revoke the old job session"
@@ -2206,9 +2377,15 @@ mod tests {
             stdio: true,
             http: None,
         };
-        let baseline = runtime_authority_intent(&args, &setup, &policy, &transports)
-            .unwrap()
-            .execution;
+        let baseline = runtime_authority_intent(
+            &args,
+            &setup,
+            &policy,
+            &transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap()
+        .execution;
 
         let mut setup = setup;
         let output = setup.config.max_output_bytes;
@@ -2221,9 +2398,15 @@ mod tests {
                 "max_write_bytes" => setup.config.max_write_bytes = write + 1024,
                 _ => unreachable!(),
             }
-            let after = runtime_authority_intent(&args, &setup, &policy, &transports)
-                .unwrap()
-                .execution;
+            let after = runtime_authority_intent(
+                &args,
+                &setup,
+                &policy,
+                &transports,
+                &MountEnvironment::default(),
+            )
+            .unwrap()
+            .execution;
             assert_ne!(
                 baseline, after,
                 "{field} changes must invalidate replayable response authority"
@@ -2268,8 +2451,22 @@ mod tests {
             stdio: false,
             http: None,
         };
-        let before = runtime_authority_intent(&args, &setup, &policy, &before_transports).unwrap();
-        let after = runtime_authority_intent(&args, &setup, &policy, &after_transports).unwrap();
+        let before = runtime_authority_intent(
+            &args,
+            &setup,
+            &policy,
+            &before_transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
+        let after = runtime_authority_intent(
+            &args,
+            &setup,
+            &policy,
+            &after_transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
         assert_eq!(
             before, after,
             "transport credential rotation must not revoke execution-lifetime job authority"
@@ -2315,17 +2512,37 @@ mod tests {
             http: Some(http("token-two")),
         };
         assert_eq!(
-            runtime_authority_intent(&args, &setup, &policy, &before).unwrap(),
-            runtime_authority_intent(&args, &setup, &policy, &after).unwrap(),
+            runtime_authority_intent(
+                &args,
+                &setup,
+                &policy,
+                &before,
+                &MountEnvironment::default()
+            )
+            .unwrap(),
+            runtime_authority_intent(&args, &setup, &policy, &after, &MountEnvironment::default())
+                .unwrap(),
             "ngrok credential rotation must not revoke execution-lifetime job authority"
         );
 
         let mut changed_setup = setup;
-        let before_revision =
-            runtime_authority_intent(&args, &changed_setup, &policy, &before).unwrap();
+        let before_revision = runtime_authority_intent(
+            &args,
+            &changed_setup,
+            &policy,
+            &before,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
         changed_setup.config.owner_password_revision = Some("rotated".to_owned());
-        let after_revision =
-            runtime_authority_intent(&args, &changed_setup, &policy, &before).unwrap();
+        let after_revision = runtime_authority_intent(
+            &args,
+            &changed_setup,
+            &policy,
+            &before,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
         assert_eq!(
             before_revision, after_revision,
             "OAuth owner-password rotation must not revoke execution-lifetime job authority"
@@ -2353,12 +2570,26 @@ mod tests {
             stdio: true,
             http: None,
         };
-        let baseline = runtime_authority_intent(&args, &setup, &policy, &transports).unwrap();
+        let baseline = runtime_authority_intent(
+            &args,
+            &setup,
+            &policy,
+            &transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
         // Two profiles with identical filesystem grants still own independent
         // remote Start/credential namespaces; a restart must not reuse Jobs.
         let mut alternate = Args::try_parse_from(["dotlink"]).unwrap();
         alternate.profile = Some("work".to_owned());
-        let work = runtime_authority_intent(&alternate, &setup, &policy, &transports).unwrap();
+        let work = runtime_authority_intent(
+            &alternate,
+            &setup,
+            &policy,
+            &transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
         assert_eq!(baseline.execution, work.execution);
         assert_ne!(baseline.job_session, work.job_session);
 
@@ -2369,8 +2600,14 @@ mod tests {
             new_tunnel: setup.new_tunnel,
             protected_paths: setup.protected_paths.clone(),
         };
-        let retention =
-            runtime_authority_intent(&args, &retention_setup, &policy, &transports).unwrap();
+        let retention = runtime_authority_intent(
+            &args,
+            &retention_setup,
+            &policy,
+            &transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
         assert_eq!(baseline.execution, retention.execution);
         assert_ne!(baseline.job_session, retention.job_session);
 
@@ -2381,7 +2618,14 @@ mod tests {
             new_tunnel: setup.new_tunnel,
             protected_paths: setup.protected_paths,
         };
-        let spool = runtime_authority_intent(&args, &spool_setup, &policy, &transports).unwrap();
+        let spool = runtime_authority_intent(
+            &args,
+            &spool_setup,
+            &policy,
+            &transports,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
         assert_eq!(baseline.execution, spool.execution);
         assert_ne!(baseline.job_session, spool.job_session);
     }
@@ -2420,8 +2664,17 @@ mod tests {
             stdio: false,
             http: None,
         };
-        let before = runtime_authority_intent(&args, &setup, &policy, &before).unwrap();
-        let after = runtime_authority_intent(&args, &setup, &policy, &after).unwrap();
+        let before = runtime_authority_intent(
+            &args,
+            &setup,
+            &policy,
+            &before,
+            &MountEnvironment::default(),
+        )
+        .unwrap();
+        let after =
+            runtime_authority_intent(&args, &setup, &policy, &after, &MountEnvironment::default())
+                .unwrap();
         assert_eq!(
             before.execution, after.execution,
             "logical tunnel topology must not change machine execution authority"
@@ -2467,6 +2720,7 @@ mod tests {
             &setup,
             &policy,
             &transports("https://api.openai.com"),
+            &MountEnvironment::default(),
         )
         .unwrap();
         let slashed = runtime_authority_intent(
@@ -2474,6 +2728,7 @@ mod tests {
             &setup,
             &policy,
             &transports("https://API.OpenAI.com:443///"),
+            &MountEnvironment::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2510,8 +2765,7 @@ mod tests {
                 deny_write_roots: vec![deny_alias.clone()],
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell: host_services::HostShell::default(),
             log: LogConfig::default(),
             serialize: false,
@@ -2568,8 +2822,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -2623,46 +2876,51 @@ mod tests {
         let cache = root.join("cache");
         std::fs::create_dir(&cache).unwrap();
         let manager = jobs::JobManager::new(Duration::from_secs(60)).unwrap();
-        let prepared = LocalMachine::prepare_with_job_root(
-            MachineConfig {
-                access: AccessSpec {
-                    base_dir: root.clone(),
-                    read_roots: vec![root],
-                    write_roots: Vec::new(),
-                    deny_read_roots: Vec::new(),
-                    deny_write_roots: Vec::new(),
-                    unrestricted_fs: false,
-                },
-                cache_mounts: vec![SandboxCacheMount {
-                    source: cache,
-                    target: PathBuf::from("/tmp/home/.cache/test"),
-                    writable: false,
-                }],
-                shell_env: Vec::new(),
-                host_shell: host_services::HostShell::default(),
-                log: LogConfig::default(),
-                serialize: false,
-                allow_shell: false,
-                sandbox_shell: false,
-                allow_network: false,
-                max_shell_timeout_secs: 60,
-                max_output_bytes: 4096,
-                max_read_bytes: 4096,
-                max_write_bytes: 4096,
-                task_result_budget: None,
-                sync_hold: None,
-                job_retention_secs: 60,
-                job_spool_bytes: crate::limits::DEFAULT_JOB_SPOOL_BYTES,
-                protected_paths: Vec::new(),
+        let config = MachineConfig {
+            access: AccessSpec {
+                base_dir: root.clone(),
+                read_roots: vec![root],
+                write_roots: Vec::new(),
+                deny_read_roots: Vec::new(),
+                deny_write_roots: Vec::new(),
+                unrestricted_fs: false,
             },
-            manager.protected_path(),
-        )
-        .await
-        .unwrap();
-        let cache = &prepared.authority_value()["cache_mounts"][0];
-        assert!(cache["dev"].as_u64().is_some(), "{cache}");
-        assert!(cache["ino"].as_u64().is_some(), "{cache}");
-        assert!(cache["rdev"].as_u64().is_some(), "{cache}");
+            mounts: vec![
+                MountGrant {
+                    source: cache.clone(),
+                    target: "/tmp/home/.cache/test".into(),
+                    mode: CacheMode::default(),
+                    env: Default::default(),
+                }
+                .resolve(),
+            ],
+            host_shell: host_services::HostShell::default(),
+            log: LogConfig::default(),
+            serialize: false,
+            allow_shell: false,
+            sandbox_shell: false,
+            allow_network: false,
+            max_shell_timeout_secs: 60,
+            max_output_bytes: 4096,
+            max_read_bytes: 4096,
+            max_write_bytes: 4096,
+            task_result_budget: None,
+            sync_hold: None,
+            job_retention_secs: 60,
+            job_spool_bytes: crate::limits::DEFAULT_JOB_SPOOL_BYTES,
+            protected_paths: Vec::new(),
+        };
+        let prepare =
+            |config| LocalMachine::prepare_with_job_root(config, manager.protected_path());
+        let prepared = prepare(config.clone()).await.unwrap();
+        let binding = &prepared.authority_value()["shell_mounts"];
+        assert!(binding.is_string());
+        let same = prepare(config.clone()).await.unwrap();
+        assert_eq!(binding, &same.authority_value()["shell_mounts"]);
+        std::fs::rename(&cache, temp.path().join("old")).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        let replaced = prepare(config).await.unwrap();
+        assert_ne!(binding, &replaced.authority_value()["shell_mounts"]);
         manager.shutdown().await.unwrap();
     }
 
@@ -2689,8 +2947,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell: host_services::HostShell::default(),
             log: LogConfig::default(),
             serialize: false,

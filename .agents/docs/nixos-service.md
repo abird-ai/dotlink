@@ -21,8 +21,9 @@ services.dotlink = {
 };
 ```
 
-This runs `dotlink --no-stdio --color=never` as `alice`, with the specified
-`WorkingDirectory`. By default **no new config or secret is generated**.
+This runs `dotlink` as `alice` in the specified `WorkingDirectory` with
+`DOTLINK_STDIO=0` and `DOTLINK_COLOR=never`. By default **no new config or
+secret is generated**.
 dotlink loads that user's usual files:
 
 - `$XDG_CONFIG_HOME/abird/dotlink/config.jsonc` or `~/.config/abird/dotlink/config.jsonc`
@@ -83,17 +84,17 @@ services.dotlink = {
     # Optional durable-job tuning from the normal profile schema:
     job_retention_secs = 3600;
     job_spool_bytes = 536870912;
+    logging.verbosity = "tools";
   };
 
   extraPackages = with pkgs; [ git ripgrep fd ];
-    logging.verbosity = "tools";
-  };
 };
 ```
 
-A read-only JSON document with schema version 12 is generated in the Nix store
-and passed to dotlink through `DOTLINK_CONFIG_FILE`. This *only* overrides the
-profile JSON; unless explicitly overridden, dotlink still loads the selected
+Omit `settings.version`: the module supplies schema version 13 and rejects
+other explicit versions. It renders the profile JSON in the Nix store and
+stages it for `DOTLINK_CONFIG_FILE`. This *only* overrides the profile JSON;
+unless explicitly overridden, dotlink still loads the selected
 user's own saved `runtime.key` and OAuth state. The schema is dotlink's
 existing JSONC schema, not a second independently maintained config format.
 Never include keys, passwords, or tokens inside `settings`, as Nix store
@@ -159,20 +160,23 @@ be a separate explicit secure initialization step, not a plaintext Nix option.
 
 ## Developer service access and SSH signing
 
-Host integrations and discovered caches can be enabled declaratively without
-giving the systemd service access to the user's entire home or SSH private key
-files:
+Grant the sandboxed shell specific host integrations, discovered caches and
+explicit directory mounts without sharing the user's entire home or SSH
+private keys:
 
 ```nix
 services.dotlink = {
   enable = true;
   user = "alice";
   workingDirectory = "/home/alice/projects";
+  settings.tunnel_id = "tunnel_...";
+  settings.transports.openai = true;
   settings.permissions = {
+    allow_shell = true;
     allow_nix_daemon = true;
-    nixConfig = true;
-    gitConfig = true;
-    sshAgent = true;
+    allow_nix_config = true;
+    allow_git_config = true;
+    allow_ssh_agent = true;
   };
   # GCR is discovered automatically from the service user's UID.
   # sshAgentSocket = "/run/user/1000/gcr/ssh"; # optional override
@@ -180,13 +184,20 @@ services.dotlink = {
     {kind = "cargo-registry"; mode = "rw";}
     {kind = "cargo-git"; mode = "ro";}
   ];
+  settings.mounts = [
+    {
+      source = "/home/alice/.cache/abird";
+      target = "/tmp/home/.cache/abird";
+      mode = "rw";
+    }
+  ];
 };
 ```
 
-The module supplies `--allow-shell` whenever a host integration or cache is
-requested, and automatically adds the matching `pkgs.nix`, `pkgs.git`, and
-`pkgs.openssh` executables to the service path. Other tools can still be
-added via `extraPackages`; the security boundary remains Linux Bubblewrap.
+The module adds `pkgs.nix`, `pkgs.git` and `pkgs.openssh` to the service path
+for the corresponding host integrations. It does not grant shell access;
+set `settings.permissions.allow_shell` explicitly. Add other tools via
+`extraPackages`.
 The service uses the selected Unix user's effective UID to discover a running
 GCR SSH agent even without `SSH_AUTH_SOCK` or `XDG_RUNTIME_DIR`. Discovery
 checks, in order:
@@ -222,8 +233,31 @@ user's XDG nix.conf is shared read-only only when `settings.permissions.allow_ni
 true. Git similarly maps only the user's existing `~/.gitconfig` and
 `$XDG_CONFIG_HOME/git/config`; `includeIf` targets and `.ssh` are not
 implicitly mounted. These config files may contain credentials—review before
-enabling. Each enabled `settings.caches` entry maps to a matching discovered
-`--allow-cache-<kind>=ro|rw` flag; all 13 known families are accepted.
+enabling.
+
+## Shell mounts
+
+A service using a saved profile can add mounts without editing that profile:
+
+```nix
+services.dotlink.environment.DOTLINK_MOUNTS = "/home/alice/.cache/abird:/tmp/home/.cache/abird:rw";
+```
+
+The module passes this string through unchanged. Dotlink parses comma-separated
+`SOURCE:TARGET[:ro|rw]` entries. Use absolute host directories and targets below
+`/tmp/home`. Mounts affect only the sandboxed shell, not native MCP file access.
+
+- Dotlink applies discovered caches, profile `mounts` (including `settings.mounts`),
+  `DOTLINK_MOUNTS`, then `--mount`. The last declaration for a target replaces
+  the entire entry, including any `env` bindings. Only the profile form supports
+  `env`; never put secrets in Nix settings or the unit environment.
+- An unavailable discovered cache may be skipped with a warning. Explicit
+  mounts are required: an unavailable source triggers in-process retries with
+  backoff. Invalid or nested targets, conflicting or reserved environment
+  variables, deny/protected overlaps and fixed host integration conflicts stop
+  startup with `CONFIG` (78).
+- With the shell sandbox disabled, dotlink reports inactive mounts once at
+  startup. It still validates the profile layout.
 
 ## KVM and GPU acceleration
 
@@ -427,9 +461,10 @@ uses outbound access.
 
 ```bash
 nix flake check
-nix eval .#nixosModules.default --apply builtins.typeOf
+nix eval --offline --no-write-lock-file --raw .#checks.x86_64-linux.nixos-module.drvPath
 ```
 
 The flake exports a `nixos-module` check for Linux which evaluates real
-NixOS configurations for user-profile fallback, declarative config,
-credentials, named services, enable/disable, and option validation.
+NixOS configurations for user-profile fallback, declarative config, shell
+mounts, credentials, named services, enable/disable and option validation.
+The focused evaluation above requires cached inputs and does not run dotlink.

@@ -354,27 +354,6 @@ impl SecureFs {
         .with_context(|| format!("unsafe sandbox mount source {}", path.display()))?;
         Ok(File::from(fd))
     }
-
-    /// Pin an explicitly configured shell-only cache directory.
-    #[cfg(target_os = "linux")]
-    pub fn open_canonical_directory(path: &Path) -> Result<File> {
-        let slash: OwnedFd = File::open("/")?.into();
-        let relative = path.strip_prefix("/")?;
-        let relative = if relative.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            relative
-        };
-        let fd = openat2(
-            &slash,
-            relative,
-            libc::O_RDONLY | libc::O_DIRECTORY,
-            0,
-            RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-        )
-        .with_context(|| format!("unsafe shell cache source {}", path.display()))?;
-        Ok(File::from(fd))
-    }
 }
 
 #[cfg(test)]

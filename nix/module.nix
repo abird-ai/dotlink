@@ -156,9 +156,10 @@
       default = environmentDefault;
       example = {XDG_CONFIG_HOME = "/home/alice/.config";};
       description = ''
-        Additional non-secret environment variables, such as custom XDG paths
-        or RUST_LOG. Do not place credentials here or in settings. Keys owned
-        by the module are refused: profile/config identity, credential-file and
+        Additional non-secret environment variables, such as custom XDG paths,
+        RUST_LOG or DOTLINK_MOUNTS. Dotlink parses mount declarations at startup.
+        Do not place credentials here or in settings. Keys owned by the module
+        are refused: profile/config identity, credential-file and
         SSH-agent paths come from typed options; stdio, color and supervision
         are deployment facts set by the module.
       '';
@@ -206,7 +207,7 @@
   # Keep in sync with `setup::config_version()`. The module supplies the version
   # so `settings` never restates it and an older dotlink fails closed instead of
   # guessing at a newer file.
-  schemaVersion = 12;
+  schemaVersion = 13;
   # Exact "default" is a module-only alias for the unnamed profile.
   # The runtime deliberately rejects it as a named --profile selector.
   validProfile = profile: profile == null || profile == "default" || validName profile;

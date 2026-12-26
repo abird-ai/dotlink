@@ -11,6 +11,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use aw_tools::sandbox::{MountAccess, MountRequirement, SandboxMountSpec, merge_mounts};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{process::Command, time::timeout};
 use url::Url;
@@ -340,9 +342,10 @@ impl CacheKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheMode {
+    #[default]
     #[serde(alias = "ro", alias = "read-only")]
     #[value(name = "ro", alias = "read-only")]
     ReadOnly,
@@ -352,8 +355,11 @@ pub enum CacheMode {
 }
 
 impl CacheMode {
-    pub fn writable(self) -> bool {
-        matches!(self, Self::ReadWrite)
+    fn access(self) -> MountAccess {
+        match self {
+            Self::ReadOnly => MountAccess::ReadOnly,
+            Self::ReadWrite => MountAccess::ReadWrite,
+        }
     }
 
     fn label(self) -> &'static str {
@@ -377,60 +383,124 @@ pub struct CacheGrant {
     pub mode: CacheMode,
 }
 
-/// Cache mounts live inside the Linux sandbox home, a POSIX path, whatever host
-/// build produced them. Joining with the host separator would yield
-/// `/tmp/home\.cargo` on Windows and stop matching the sandbox rule that keeps
-/// every cache target below `/tmp/home`.
-fn sandbox_join(relative: &Path) -> PathBuf {
-    let mut value = String::from("/tmp/home");
-    for component in relative.components() {
-        value.push('/');
-        value.push_str(&component.as_os_str().to_string_lossy());
-    }
-    PathBuf::from(value)
+/// Explicit shell-only mount; never a native MCP filesystem grant.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MountGrant {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    #[serde(default)]
+    pub mode: CacheMode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
-/// Parent of a sandbox path, spelled with the same POSIX separator so
-/// `CARGO_HOME` and `GRADLE_USER_HOME` stay inside the sandbox home.
-fn sandbox_parent(sandbox_path: &Path) -> String {
-    let value = sandbox_path.to_string_lossy();
-    match value.rsplit_once('/') {
-        Some((parent, _)) if !parent.is_empty() => parent.to_owned(),
-        _ => value.to_string(),
+impl MountGrant {
+    pub fn resolve(&self) -> SandboxMountSpec {
+        SandboxMountSpec {
+            source: self.source.clone(),
+            target: self.target.clone(),
+            access: self.mode.access(),
+            requirement: MountRequirement::Required,
+            env: self.env.clone(),
+        }
     }
+}
+
+impl std::str::FromStr for MountGrant {
+    type Err = anyhow::Error;
+
+    /// `--mount` and `DOTLINK_MOUNTS` share the cache flags' mode spellings.
+    fn from_str(spec: &str) -> Result<Self> {
+        let spec = spec.trim();
+        let (source, rest) = spec
+            .split_once(':')
+            .ok_or_else(|| anyhow!("mount {spec:?} must be SOURCE:TARGET[:ro|rw]"))?;
+        let (target, mode) = match rest.split_once(':') {
+            None => (rest, CacheMode::default()),
+            Some(_) if spec.ends_with(':') => {
+                bail!("mount {spec:?}: a trailing ':' needs a mode (`ro` or `rw`)")
+            }
+            Some((_, tail)) if tail.contains([':', '/']) => {
+                bail!("mount {spec:?}: paths containing ':' need the profile `mounts` list")
+            }
+            Some((target, mode)) => {
+                let mode = mode.trim();
+                let mode = CacheMode::from_str(mode, true).map_err(|_| {
+                    anyhow!(
+                        "mount {spec:?}: `{mode}` is not a mount mode (use `ro` or `rw`); a path containing ':' needs the profile `mounts` list"
+                    )
+                })?;
+                (target, mode)
+            }
+        };
+        let grant = Self {
+            source: source.trim().into(),
+            target: target.trim().into(),
+            mode,
+            env: BTreeMap::new(),
+        };
+        crate::mount_layout().validate_spec(&grant.resolve())?;
+        Ok(grant)
+    }
+}
+
+/// POSIX separators even on Windows, without transcoding host components.
+fn sandbox_join(relative: &Path) -> PathBuf {
+    let mut value = OsString::from("/tmp/home");
+    for component in relative.components() {
+        value.push("/");
+        value.push(component.as_os_str());
+    }
+    value.into()
 }
 
 impl CacheGrant {
-    pub fn sandbox_path(&self, source: &Path) -> Result<PathBuf> {
-        let home = home_dir()?;
-        let home = fs::canonicalize(&home).unwrap_or(home);
-        let path = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-        if let Ok(relative) = path.strip_prefix(&home) {
-            return Ok(sandbox_join(relative));
-        }
-        Ok(self.kind.fallback_sandbox_path())
+    pub fn resolve(&self, source: &Path) -> Result<SandboxMountSpec> {
+        self.resolve_in(source, canonical_home().ok().as_deref())
     }
 
-    pub fn shell_env(&self, sandbox_path: &Path) -> Option<(String, String)> {
-        let value = sandbox_path.to_string_lossy().to_string();
-        match self.kind {
-            CacheKind::CargoRegistry | CacheKind::CargoGit => {
-                Some(("CARGO_HOME".to_owned(), sandbox_parent(sandbox_path)))
-            }
-            CacheKind::Npm => Some(("NPM_CONFIG_CACHE".to_owned(), value)),
-            CacheKind::Pnpm => Some(("npm_config_store_dir".to_owned(), value)),
-            CacheKind::Yarn => Some(("YARN_CACHE_FOLDER".to_owned(), value)),
-            CacheKind::Pip => Some(("PIP_CACHE_DIR".to_owned(), value)),
-            CacheKind::Uv => Some(("UV_CACHE_DIR".to_owned(), value)),
-            CacheKind::GoMod => Some(("GOMODCACHE".to_owned(), value)),
-            CacheKind::GoBuild => Some(("GOCACHE".to_owned(), value)),
-            CacheKind::Gradle => {
-                Some(("GRADLE_USER_HOME".to_owned(), sandbox_parent(sandbox_path)))
-            }
-            CacheKind::Sccache => Some(("SCCACHE_DIR".to_owned(), value)),
-            CacheKind::Ccache => Some(("CCACHE_DIR".to_owned(), value)),
-            CacheKind::Maven => None,
-        }
+    fn resolve_in(&self, source: &Path, home: Option<&Path>) -> Result<SandboxMountSpec> {
+        // Canonical spellings only determine the projection, never the host grant.
+        let target = home
+            .and_then(|home| {
+                let path = fs::canonicalize(source);
+                path.as_deref()
+                    .unwrap_or(source)
+                    .strip_prefix(home)
+                    .ok()
+                    .map(sandbox_join)
+            })
+            .unwrap_or_else(|| self.kind.fallback_sandbox_path());
+        Ok(SandboxMountSpec {
+            source: source.to_path_buf(),
+            env: self.shell_env(&target)?,
+            target,
+            access: self.mode.access(),
+            requirement: MountRequirement::Optional,
+        })
+    }
+
+    fn shell_env(&self, target: &Path) -> Result<BTreeMap<String, String>> {
+        let parent = || target.parent().unwrap_or(target);
+        let (name, path) = match self.kind {
+            CacheKind::CargoRegistry | CacheKind::CargoGit => ("CARGO_HOME", parent()),
+            CacheKind::Npm => ("NPM_CONFIG_CACHE", target),
+            CacheKind::Pnpm => ("npm_config_store_dir", target),
+            CacheKind::Yarn => ("YARN_CACHE_FOLDER", target),
+            CacheKind::Pip => ("PIP_CACHE_DIR", target),
+            CacheKind::Uv => ("UV_CACHE_DIR", target),
+            CacheKind::GoMod => ("GOMODCACHE", target),
+            CacheKind::GoBuild => ("GOCACHE", target),
+            CacheKind::Gradle => ("GRADLE_USER_HOME", parent()),
+            CacheKind::Sccache => ("SCCACHE_DIR", target),
+            CacheKind::Ccache => ("CCACHE_DIR", target),
+            CacheKind::Maven => return Ok(BTreeMap::new()),
+        };
+        let value = path
+            .to_str()
+            .with_context(|| format!("cache path for {name} must be valid UTF-8"))?;
+        Ok(BTreeMap::from([(name.to_owned(), value.to_owned())]))
     }
 }
 
@@ -456,6 +526,9 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub caches: Vec<CacheGrant>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountGrant>,
 
     #[serde(default)]
     pub tunnel_id: Option<String>,
@@ -540,7 +613,7 @@ struct TunnelRecord {
 }
 
 fn config_version() -> u32 {
-    12
+    13
 }
 
 fn default_true() -> bool {
@@ -611,6 +684,7 @@ fn default_app_config() -> AppConfig {
         oauth: OAuthConfig::default(),
         permissions: PermissionConfig::default(),
         caches: Vec::new(),
+        mounts: Vec::new(),
         tunnel_id: None,
         runtime_api_key: String::new(),
         runtime_key_revision: None,
@@ -680,7 +754,8 @@ fn migration_step(
         // and transports.ngrok_domain (None by default).
         // v11 adds serialize (false) and logging.verbosity (lifecycle).
         // v12 makes a cache entry's `path` optional so discovery can supply it.
-        9..=11 => Ok(()),
+        // v13 adds explicit shell mounts (empty by default).
+        9..=12 => Ok(()),
         version => bail!(
             "profile uses schema version {version}; no automatic migration path to version {} is defined. Back up the profile and migrate it with a compatible dotlink version before using this one",
             config_version()
@@ -852,7 +927,12 @@ async fn load_or_setup_with(
     let tunnel_requested = !overrides.no_tunnel;
 
     if !force_setup {
-        if let Some(mut config) = read_profile_config(profile)? {
+        if let Some(mut config) = read_profile_config(profile).with_context(|| {
+            config_path(profile).map_or_else(
+                |_| "invalid profile config".to_owned(),
+                |path| format!("invalid profile config {}", path.display()),
+            )
+        })? {
             // A one-run refusal is authoritative before any lower-priority
             // OpenAI environment setting or private key is consulted.
             if overrides.no_tunnel {
@@ -992,16 +1072,33 @@ fn env_flag(name: &str) -> Result<Option<bool>> {
     parse_env_flag(name, &raw.to_string_lossy())
 }
 
+fn env_list(name: &str) -> Result<String> {
+    env::var_os(name)
+        .unwrap_or_default()
+        .into_string()
+        .map_err(|_| crate::recovery::operator(anyhow!("{name} must be valid UTF-8")))
+}
+
+/// Comma-separated `SOURCE:TARGET[:ro|rw]` entries in declaration order.
+pub fn env_mount_grants() -> Result<Vec<MountGrant>> {
+    parse_mount_list(&env_list("DOTLINK_MOUNTS")?).context("invalid DOTLINK_MOUNTS")
+}
+
+fn parse_mount_list(raw: &str) -> Result<Vec<MountGrant>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::parse)
+        .collect()
+}
+
 /// `DOTLINK_CACHES=cargo-registry:rw,go-mod:ro` as CLI-equivalent requests.
 ///
 /// Returned in order so a caller can let a later layer override an earlier one
 /// for the same cache kind. Resolution to concrete paths is async and lives
 /// next to the `--allow-cache-*` resolver.
 pub fn env_cache_requests() -> Result<Vec<(CacheKind, CacheMode)>> {
-    let Some(raw) = env::var_os("DOTLINK_CACHES") else {
-        return Ok(Vec::new());
-    };
-    parse_cache_requests(&raw.to_string_lossy())
+    parse_cache_requests(&env_list("DOTLINK_CACHES")?)
 }
 
 fn parse_cache_requests(raw: &str) -> Result<Vec<(CacheKind, CacheMode)>> {
@@ -1132,8 +1229,21 @@ async fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
         return None;
     }
 
-    let value = String::from_utf8(output.stdout).ok()?;
-    let value = value.lines().next()?.trim();
+    cache_command_path(&output.stdout)
+}
+
+fn cache_command_path(stdout: &[u8]) -> Option<PathBuf> {
+    let line = stdout.split(|&byte| byte == b'\n').next()?;
+    let value = match std::str::from_utf8(line) {
+        Ok(text) => text.trim(),
+        #[cfg(unix)]
+        Err(_) => {
+            use std::os::unix::ffi::OsStrExt;
+            return Some(std::ffi::OsStr::from_bytes(line.trim_ascii()).into());
+        }
+        #[cfg(not(unix))]
+        Err(_) => return None,
+    };
     if value.is_empty() || matches!(value, "undefined" | "null") {
         return None;
     }
@@ -1141,14 +1251,10 @@ async fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
 }
 
 fn expand_home_path(path: PathBuf, home: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if text == "~" {
-        return home.to_path_buf();
+    match path.strip_prefix("~") {
+        Ok(relative) => home.join(relative),
+        Err(_) => path,
     }
-    if let Some(relative) = text.strip_prefix("~/") {
-        return home.join(relative);
-    }
-    path
 }
 
 fn add_cache_candidate(
@@ -2100,6 +2206,17 @@ async fn interactive_setup(
                     || "(discovered)".to_owned(),
                     |path| path.display().to_string()
                 )
+            );
+        }
+    }
+    if !config.mounts.is_empty() {
+        println!("  • Shared shell mounts:");
+        for mount in &config.mounts {
+            println!(
+                "      {:<10} {} -> {}",
+                mount.mode.label(),
+                mount.source.display(),
+                mount.target.display()
             );
         }
     }
@@ -3460,6 +3577,62 @@ fn home_dir() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("could not determine the user's home directory"))
 }
 
+fn canonical_home() -> Result<PathBuf> {
+    let home = home_dir()?;
+    Ok(fs::canonicalize(&home).unwrap_or(home))
+}
+
+/// Check each declaration before replacement, then validate the effective profile.
+/// AW reports positions in the merged slice; retain the winning config labels.
+fn validate_profile_mounts(config: &AppConfig, home: Option<&Path>) -> Result<()> {
+    let layout = crate::mount_layout();
+    let mut specs = Vec::new();
+    let mut owners = BTreeMap::new();
+    let mut add = |spec: SandboxMountSpec, owner: String, active: bool| -> Result<()> {
+        layout
+            .validate_spec(&spec)
+            .map_err(|error| anyhow!("{owner}: {error}"))?;
+        if active {
+            owners.insert(spec.target.clone(), owner);
+            specs.push(spec);
+        }
+        Ok(())
+    };
+
+    let mut cache_kinds = BTreeMap::new();
+    for (index, cache) in config.caches.iter().enumerate() {
+        let kind = cache.kind.label();
+        if let Some(first) = cache_kinds.insert(cache.kind, index) {
+            bail!("duplicate cache grant for {kind}: caches[{first}] and caches[{index}]");
+        }
+        let Some(source) = cache.path.as_deref() else {
+            continue; // Discovery belongs to runtime preparation.
+        };
+        // Missing caches still need structurally valid sources, but contribute
+        // neither a target nor environment to the effective layout.
+        let usable = fs::read_dir(source).is_ok();
+        let home = home.filter(|_| usable);
+        let owner = format!("caches[{index}] {kind}");
+        let spec = cache
+            .resolve_in(source, home)
+            .map_err(|error| anyhow!("{owner}: {error}"))?;
+        add(spec, owner, usable)?;
+    }
+    for (index, mount) in config.mounts.iter().enumerate() {
+        add(mount.resolve(), format!("mounts[{index}]"), true)?;
+    }
+
+    let mounts = merge_mounts(specs);
+    layout.validate(&mounts).map_err(|error| {
+        let entries = error
+            .indices()
+            .map(|index| owners[&mounts[index].target].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow!("{entries}: {error}")
+    })
+}
+
 fn validate_config_structure(config: &AppConfig) -> Result<()> {
     if config.version != config_version() {
         bail!(
@@ -3562,21 +3735,12 @@ fn validate_config_structure(config: &AppConfig) -> Result<()> {
         }
     }
 
-    let mut cache_kinds = std::collections::BTreeSet::new();
-    for cache in &config.caches {
-        if let Some(path) = cache.path.as_ref()
-            && !path.is_absolute()
-        {
-            bail!(
-                "cache path for {} must be absolute: {}",
-                cache.kind.label(),
-                path.display()
-            );
-        }
-        if !cache_kinds.insert(cache.kind) {
-            bail!("duplicate cache grant for {}", cache.kind.label());
-        }
-    }
+    let home = if config.caches.iter().any(|cache| cache.path.is_some()) {
+        canonical_home().ok()
+    } else {
+        None
+    };
+    validate_profile_mounts(config, home.as_deref()).map_err(crate::recovery::operator)?;
 
     if let Some(tunnel_id) = config.tunnel_id.as_deref() {
         validate_tunnel_id(tunnel_id)?;
@@ -3758,6 +3922,7 @@ mod tests {
             oauth: OAuthConfig::default(),
             permissions: PermissionConfig::default(),
             caches: Vec::new(),
+            mounts: Vec::new(),
             serialize: false,
             logging: LoggingConfig::default(),
             tunnel_id: Some("tunnel_0123456789abcdef0123456789abcdef".to_owned()),
@@ -4076,60 +4241,162 @@ mod tests {
 
     #[test]
     fn cache_grants_map_home_paths_into_private_sandbox_home() {
-        let home = home_dir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let source = home.join(".cargo").join("registry");
         let cargo = CacheGrant {
             kind: CacheKind::CargoRegistry,
-            path: Some(home.join(".cargo/registry")),
+            path: None,
             mode: CacheMode::ReadOnly,
-        };
-        let source = cargo.path.clone().unwrap();
-        let target = cargo.sandbox_path(&source).unwrap();
-        assert_eq!(target, PathBuf::from("/tmp/home/.cargo/registry"));
-        assert_eq!(
-            cargo.shell_env(&target),
-            Some(("CARGO_HOME".to_owned(), "/tmp/home/.cargo".to_owned()))
-        );
+        }
+        .resolve_in(&source, Some(&home))
+        .unwrap();
+        assert_eq!(cargo.source, source);
+        assert_eq!(cargo.target.as_os_str(), "/tmp/home/.cargo/registry");
+        assert_eq!(cargo.env["CARGO_HOME"], "/tmp/home/.cargo");
+        assert_eq!(cargo.access, MountAccess::ReadOnly);
+        assert_eq!(cargo.requirement, MountRequirement::Optional);
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn cache_host_bytes_are_preserved_but_env_must_be_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"cache-\xff");
+        let detected = cache_command_path(b"~/cache-\xff\n").unwrap();
+        let source = expand_home_path(detected, &home);
+        assert_eq!(source, home.join(name));
         let npm = CacheGrant {
             kind: CacheKind::Npm,
-            path: Some(home.join(".npm")),
+            path: None,
             mode: CacheMode::ReadWrite,
         };
-        let source = npm.path.clone().unwrap();
-        let target = npm.sandbox_path(&source).unwrap();
-        assert_eq!(target, PathBuf::from("/tmp/home/.npm"));
-        assert_eq!(
-            npm.shell_env(&target),
-            Some(("NPM_CONFIG_CACHE".to_owned(), "/tmp/home/.npm".to_owned()))
-        );
-        assert!(npm.mode.writable());
-        assert!(!cargo.mode.writable());
+        let spec = npm
+            .resolve_in(&source, Some(&home.join("elsewhere")))
+            .unwrap();
+        assert_eq!(spec.source, source);
+        assert_eq!(spec.env["NPM_CONFIG_CACHE"], "/tmp/home/.npm");
+        let error = npm.resolve_in(&source, Some(&home)).unwrap_err();
+        assert!(error.to_string().contains("NPM_CONFIG_CACHE"));
     }
 
     #[test]
-    fn cache_validation_rejects_relative_and_duplicate_grants() {
+    fn cache_validation_rejects_invalid_paths_and_duplicate_grants() {
+        let temp = tempfile::tempdir().unwrap();
         let mut config = example_config();
-        config.caches = vec![CacheGrant {
+        config.caches.push(CacheGrant {
             kind: CacheKind::Npm,
-            path: Some(PathBuf::from(".npm")),
+            path: None,
             mode: CacheMode::ReadOnly,
-        }];
+        });
+        for path in [PathBuf::from(".npm"), temp.path().join("bad\0path")] {
+            config.caches[0].path = Some(path);
+            let error = validate_profile_mounts(&config, None).unwrap_err();
+            assert!(error.to_string().contains("caches[0] npm"), "{error}");
+        }
+        config.caches[0].path = None;
+        config.caches.push(config.caches[0].clone());
         assert!(validate_config(&config).is_err());
+    }
 
-        let home = home_dir().unwrap();
+    #[cfg(unix)]
+    #[test]
+    fn mount_list_uses_cli_modes_and_validates_each_spec() {
+        let grants = parse_mount_list(" /srv/a : /tmp/home/a , /srv/b:/tmp/home/b:RW ").unwrap();
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].source, Path::new("/srv/a"));
+        assert_eq!(grants[0].mode, CacheMode::ReadOnly);
+        assert_eq!(grants[1].resolve().access, MountAccess::ReadWrite);
+        assert_eq!(grants[1].resolve().requirement, MountRequirement::Required);
+        let long =
+            parse_mount_list("/srv/a:/tmp/home/a:read-only,/srv/b:/tmp/home/b:read-write").unwrap();
+        assert_eq!(long, grants);
+        for spec in [
+            "relative:/tmp/home/a",
+            "/srv/a:/tmp/home/../escape",
+            "/srv/a:/tmp/home/a:bad",
+            "/srv/a:b:/tmp/home/a:ro",
+            "/srv/a:/tmp/home/a:",
+        ] {
+            assert!(spec.parse::<MountGrant>().is_err(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn profile_mounts_are_strict_even_when_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut profile = serde_json::json!({
+            "version": config_version(),
+            "mounts": [{
+                "source": temp.path().join("not-yet-present"),
+                "target": "/tmp/home/tool",
+                "env": {"TOOL_DIR": "/tmp/home/tool"}
+            }]
+        });
+        let mut config = load_config(&profile.to_string()).unwrap();
+        validate_config_structure(&config).unwrap();
+        assert_eq!(config.mounts[0].mode, CacheMode::ReadOnly);
+        let saved = load_config(&serialize_jsonc(&config).unwrap()).unwrap();
+        assert_eq!(saved.mounts, config.mounts);
+        profile["mounts"][0]["typo"] = true.into();
+        assert!(load_config(&profile.to_string()).is_err());
+
+        config.mounts.push(config.mounts[0].clone());
+        config.mounts[0].env.insert("bad name".into(), "x".into());
+        let error = validate_config_structure(&config).unwrap_err();
+        assert!(error.to_string().contains("mounts[0]"), "{error}");
+        assert_eq!(
+            crate::recovery::Recovery::of(&error),
+            crate::recovery::Recovery::Operator
+        );
+    }
+
+    #[test]
+    fn profile_layout_names_winning_entries_and_skips_missing_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let registry = home.join(".cargo").join("registry");
+        let mut config = example_config();
         config.caches = vec![
             CacheGrant {
                 kind: CacheKind::Npm,
-                path: Some(home.join(".npm")),
+                path: None,
                 mode: CacheMode::ReadOnly,
             },
             CacheGrant {
-                kind: CacheKind::Npm,
-                path: Some(home.join(".npm-alt")),
-                mode: CacheMode::ReadWrite,
+                kind: CacheKind::CargoRegistry,
+                path: Some(registry.clone()),
+                mode: CacheMode::ReadOnly,
             },
         ];
-        assert!(validate_config(&config).is_err());
+        let grant = MountGrant {
+            source: home.join("tool"),
+            target: "/tmp/home/tool".into(),
+            mode: CacheMode::ReadOnly,
+            env: BTreeMap::from([("CARGO_HOME".into(), "/tmp/home/tool".into())]),
+        };
+        config.mounts = vec![grant.clone(), grant];
+        validate_profile_mounts(&config, Some(&home)).unwrap();
+        fs::create_dir_all(registry).unwrap();
+        let error = validate_profile_mounts(&config, Some(&home)).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("caches[1] Cargo registry"), "{message}");
+        assert!(message.contains("mounts[1]"), "{message}");
+        assert!(!message.contains("mounts[0]"), "{message}");
+
+        config.mounts[1].env.clear();
+        validate_profile_mounts(&config, Some(&home)).unwrap();
+        config.mounts[0].target = "/tmp/home/.cargo/registry/child".into();
+        config.mounts[0].env.clear();
+        let error = validate_profile_mounts(&config, Some(&home)).unwrap_err();
+        assert!(error.to_string().contains("mounts[0]"), "{error}");
+        assert!(
+            error.to_string().contains("caches[1] Cargo registry"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4519,12 +4786,16 @@ mod tests {
     }
 
     #[test]
-    fn cache_grant_may_omit_its_path() {
-        let config = parse_jsonc::<AppConfig>(
+    fn v12_migration_preserves_pathless_caches_without_adding_mounts() {
+        let config = load_config(
             r#"{ "version": 12, "transports": { "openai": false }, "caches": [ { "kind": "cargo-registry", "mode": "read_write" } ] }"#,
         )
         .unwrap();
+        assert_eq!(config.version, config_version());
+        assert!(config.mounts.is_empty());
+        assert!(!serialize_jsonc(&config).unwrap().contains("\"mounts\""));
         assert_eq!(config.caches.len(), 1);
+        assert_eq!(config.caches[0].mode, CacheMode::ReadWrite);
         assert!(config.caches[0].path.is_none());
         validate_config(&config).expect("a discovered cache path is valid");
     }
@@ -4676,8 +4947,15 @@ mod tests {
         let too_old = load_config(r#"{ "version": 8 }"#).err().unwrap();
         assert!(too_old.to_string().contains("no automatic migration path"));
 
-        let newer = load_config(r#"{ "version": 13 }"#).err().unwrap();
-        assert!(newer.to_string().contains("newer schema version 13"));
+        let next = config_version() + 1;
+        let newer = load_config(&format!(r#"{{ "version": {next} }}"#))
+            .err()
+            .unwrap();
+        assert!(
+            newer
+                .to_string()
+                .contains(&format!("newer schema version {next}"))
+        );
 
         let missing = load_config(r#"{ "transports": { "openai": false }, "permissions": {} }"#);
         assert!(missing.is_err(), "a missing version is never guessed");

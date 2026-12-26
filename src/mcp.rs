@@ -32,7 +32,12 @@ use aw_mcp_protocol::{
     decorate_and_fit_complete_result, fit_complete_result,
     set_stored_receipt_timestamp as set_stored_receipt_ts, validate_complete_result,
 };
-use aw_tools::budget::SerializedResultBytes;
+use aw_tools::{budget::SerializedResultBytes, sandbox::SandboxMountSpec};
+#[cfg(target_os = "linux")]
+use aw_tools::{
+    sandbox::MountAccess,
+    sandbox_linux::{PreparedMount, PreparedMounts},
+};
 use rmcp::{
     ErrorData as McpError,
     handler::server::router::tool::ToolRouter,
@@ -71,8 +76,7 @@ pub struct AccessSpec {
 #[derive(Clone, Debug)]
 pub struct MachineConfig {
     pub access: AccessSpec,
-    pub cache_mounts: Vec<SandboxCacheMount>,
-    pub shell_env: Vec<(String, String)>,
+    pub mounts: Vec<SandboxMountSpec>,
     #[cfg(target_os = "linux")]
     pub host_shell: crate::host_services::HostShell,
     pub log: LogConfig,
@@ -96,72 +100,80 @@ pub struct MachineConfig {
     pub protected_paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
-pub struct SandboxCacheMount {
-    pub source: PathBuf,
-    pub target: PathBuf,
-    pub writable: bool,
-}
-
-#[derive(Clone, Debug)]
-struct PreparedCacheMount {
-    source: PathBuf,
-    target: PathBuf,
-    writable: bool,
-    #[cfg(target_os = "linux")]
-    pinned: Arc<std::fs::File>,
-}
-
+/// Product policy only. AW pins sources and checks the effective guest layout.
 #[cfg(target_os = "linux")]
-impl PreparedCacheMount {
-    fn verify_source_identity(&self) -> Result<()> {
-        use std::os::unix::fs::MetadataExt as _;
-        let pinned = self.pinned.metadata().with_context(|| {
-            format!(
-                "cannot inspect prepared cache source {}",
-                self.source.display()
-            )
-        })?;
-        let current_path = std::fs::canonicalize(&self.source).with_context(|| {
-            format!(
-                "shell cache source changed or disappeared since preparation: {}",
-                self.source.display()
-            )
-        })?;
-        let current = std::fs::metadata(&current_path).with_context(|| {
-            format!(
-                "cannot inspect shell cache source {}",
-                current_path.display()
-            )
-        })?;
-        if current_path != self.source
-            || pinned.dev() != current.dev()
-            || pinned.ino() != current.ino()
-        {
-            bail!(
-                "shell cache source changed since preparation: {}; restart dotlink to re-authorize the new directory",
-                self.source.display()
-            );
-        }
-        Ok(())
-    }
-}
+fn prepare_shell_mounts(
+    specs: Vec<SandboxMountSpec>,
+    access: &AccessPolicy,
+    protected: &[PathBuf],
+    host: &crate::host_services::HostShell,
+) -> Result<PreparedMounts> {
+    use crate::recovery::Recovery;
+    use aw_tools::sandbox::{MountErrorKind, MountLayout, MountRequirement};
 
-#[cfg(all(test, target_os = "linux"))]
-impl PreparedCacheMount {
-    fn for_test(source: PathBuf, target: PathBuf, writable: bool) -> Self {
-        let source = std::fs::canonicalize(source).expect("test cache source canonicalizes");
-        let pinned = Arc::new(
-            crate::secure_fs::SecureFs::open_canonical_directory(&source)
-                .expect("test cache source pins"),
-        );
-        Self {
-            source,
-            target,
-            writable,
-            pinned,
-        }
-    }
+    let targets = host
+        .mounts
+        .iter()
+        .map(|m| m.target.as_path())
+        .collect::<Vec<_>>();
+    let env = host
+        .environment
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect::<Vec<_>>();
+    let layout = MountLayout {
+        reserved_targets: &targets,
+        fixed_env: &env,
+        ..crate::mount_layout()
+    };
+    layout
+        .prepare(
+            specs,
+            |mount, _file| {
+                let paths = [&mount.source, &mount.target];
+                if paths.iter().any(|path| {
+                    access.overlaps_deny_read(path)
+                        || protected.iter().any(|guard| paths_overlap(path, guard))
+                }) {
+                    return None;
+                }
+                if mount.access == MountAccess::ReadWrite
+                    && paths.iter().any(|path| access.overlaps_deny_write(path))
+                {
+                    let target = mount.target.display();
+                    match mount.requirement {
+                        MountRequirement::Required => {
+                            tracing::warn!(%target, "deny-write narrows shell mount to read-only")
+                        }
+                        MountRequirement::Optional => {
+                            tracing::debug!(%target, "deny-write narrows cache to read-only")
+                        }
+                    }
+                    return Some(MountAccess::ReadOnly);
+                }
+                Some(mount.access)
+            },
+            |mount, error| {
+                let target = mount.target.display();
+                if error.kind == MountErrorKind::Denied {
+                    tracing::debug!(%target, %error, "skipping denied cache");
+                } else {
+                    tracing::warn!(%target, %error, "skipping unavailable cache");
+                }
+            },
+        )
+        .map_err(|error| {
+            let recovery = match error.kind {
+                MountErrorKind::Unavailable => Recovery::Runtime {
+                    reset_backoff: false,
+                },
+                MountErrorKind::DuplicateTarget => Recovery::Process,
+                MountErrorKind::Invalid | MountErrorKind::Denied | MountErrorKind::NotDirectory => {
+                    Recovery::Operator
+                }
+            };
+            recovery.tag(error)
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -180,8 +192,8 @@ struct AccessPolicy {
 #[derive(Clone, Debug)]
 struct RuntimeConfig {
     access: AccessPolicy,
-    cache_mounts: Vec<PreparedCacheMount>,
-    shell_env: Vec<(String, String)>,
+    #[cfg(target_os = "linux")]
+    mounts: PreparedMounts,
     #[cfg(target_os = "linux")]
     host_shell: crate::host_services::HostShell,
     log: LogConfig,
@@ -753,6 +765,7 @@ fn contains_parent_component(path: &Path) -> bool {
         .any(|component| component == Component::ParentDir)
 }
 
+#[cfg(target_os = "linux")]
 fn path_depth(path: &Path) -> usize {
     path.components().count()
 }
@@ -795,7 +808,7 @@ async fn canonicalize_grant(base_dir: &Path, path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
@@ -968,12 +981,14 @@ impl AccessPolicy {
             .any(|root| path.starts_with(root))
     }
 
+    #[cfg(target_os = "linux")]
     fn overlaps_deny_read(&self, path: &Path) -> bool {
         self.deny_read_roots
             .iter()
             .any(|root| paths_overlap(path, root))
     }
 
+    #[cfg(target_os = "linux")]
     fn overlaps_deny_write(&self, path: &Path) -> bool {
         self.deny_write_roots
             .iter()
@@ -994,14 +1009,17 @@ impl AccessPolicy {
         self.unrestricted_fs || self.read_roots.iter().any(|root| path.starts_with(root))
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     fn grant_write(&self, path: &Path) -> bool {
         self.unrestricted_fs || self.write_roots.iter().any(|root| path.starts_with(root))
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     fn can_read(&self, path: &Path) -> bool {
         !self.denied_read(path) && self.grant_read(path)
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     fn can_write(&self, path: &Path) -> bool {
         !self.denied_write(path) && self.grant_write(path)
     }
@@ -1106,6 +1124,12 @@ impl AccessPolicy {
         value.replace(std::path::MAIN_SEPARATOR, "/")
     }
 
+    #[cfg(target_os = "linux")]
+    fn needs_readonly_rebind(&self, path: &Path) -> bool {
+        !self.denied_read(path) && self.grant_read(path) && self.grant_write(path)
+    }
+
+    #[cfg(target_os = "linux")]
     fn sandbox_mounts(&self) -> Vec<(PathBuf, bool)> {
         if self.unrestricted_fs {
             return vec![(PathBuf::from("/"), true)];
@@ -1279,17 +1303,32 @@ fn shell_policy_conflict(message: String) -> anyhow::Error {
 /// read-only rebind makes the leaf itself a mountpoint, while ancestor anchors
 /// stabilize the namespace above it. Missing names and symlink spellings remain
 /// fail-closed because there is no stable leaf mountpoint at the configured name.
-/// Cache/host/runtime integrations keep their stricter overlap rules because
+/// Shell/host/runtime integrations keep their stricter overlap rules because
 /// they are independent remappings rather than the user's ordinary grant tree.
 #[cfg(target_os = "linux")]
 fn validate_shell_guards(
     access: &AccessPolicy,
-    cache_mounts: &[PreparedCacheMount],
+    shell_mounts: &[PreparedMount],
     protected_paths: &[PathBuf],
     runtime: &tools::shell::RuntimeLayout,
 ) -> Result<Vec<GuardAnchor>> {
-    for cache in cache_mounts {
-        cache.verify_source_identity()?;
+    for mount in shell_mounts {
+        let changed = || {
+            format!(
+                "shell mount source changed or disappeared since preparation: {}; restart dotlink to re-authorize the directory",
+                mount.spec().source.display()
+            )
+        };
+        let retry = crate::recovery::Recovery::Runtime {
+            reset_backoff: false,
+        };
+        if !mount
+            .source_matches()
+            .with_context(changed)
+            .map_err(|e| retry.tag(e))?
+        {
+            return Err(retry.tag(anyhow!(changed())));
+        }
     }
     let guards = protected_paths
         .iter()
@@ -1335,12 +1374,24 @@ fn validate_shell_guards(
         {
             continue;
         }
-        for cache in cache_mounts.iter().filter(|cache| hide || cache.writable) {
-            if paths_overlap(guarded, &cache.source) || paths_overlap(guarded, &cache.target) {
+        for mount in shell_mounts.iter().map(PreparedMount::spec) {
+            if !hide && mount.access == MountAccess::ReadOnly {
+                // A later self-bind of a writable host grant must never cover
+                // a remap or splice a host child into its pinned directory.
+                if access.needs_readonly_rebind(guarded) && paths_overlap(guarded, &mount.target) {
+                    return Err(shell_policy_conflict(format!(
+                        "deny-write rebind {} would shadow shell mount {}",
+                        guarded.display(),
+                        mount.target.display()
+                    )));
+                }
+                continue;
+            }
+            if paths_overlap(guarded, &mount.source) || paths_overlap(guarded, &mount.target) {
                 return Err(shell_policy_conflict(format!(
-                    "cache mount {} -> {} overlaps {label} {}; remove that cache grant",
-                    cache.source.display(),
-                    cache.target.display(),
+                    "shell mount {} -> {} overlaps {label} {}; remove that mount",
+                    mount.source.display(),
+                    mount.target.display(),
                     guarded.display()
                 )));
             }
@@ -1548,38 +1599,7 @@ fn prepared_authority_value(
             .map(|path| authority_path_identity(path))
             .collect::<Vec<_>>(),
     );
-    let caches = config
-        .cache_mounts
-        .iter()
-        .map(|cache| -> Result<serde_json::Value> {
-            #[cfg(target_os = "linux")]
-            {
-                let identity =
-                    crate::secure_fs::file_identity(&cache.pinned).with_context(|| {
-                        format!(
-                            "cannot fingerprint prepared cache source {}",
-                            cache.source.display()
-                        )
-                    })?;
-                Ok(serde_json::json!({
-                    "source": cache.source,
-                    "target": cache.target,
-                    "writable": cache.writable,
-                    "dev": identity.dev,
-                    "ino": identity.ino,
-                    "rdev": identity.rdev,
-                }))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                Ok(serde_json::json!({
-                    "source": authority_path_identity(&cache.source),
-                    "target": cache.target,
-                    "writable": cache.writable,
-                }))
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
+
     let executable_authority = |executable: &tools::shell::PreparedExecutable| {
         #[cfg(unix)]
         {
@@ -1635,7 +1655,6 @@ fn prepared_authority_value(
         "deny_read_roots": config.access.deny_read_roots.iter().map(|path| authority_path_identity(path)).collect::<Vec<_>>(),
         "deny_write_roots": config.access.deny_write_roots.iter().map(|path| authority_path_identity(path)).collect::<Vec<_>>(),
         "protected_paths": protected_paths,
-        "cache_mounts": caches,
         "shell_tool": launchers.shell_tool.map(aw_tools::filesystem::batch::NodeTool::name),
         "shell_program": shell_program_authority,
         "bwrap_program": bwrap_program_authority,
@@ -1666,6 +1685,7 @@ fn prepared_authority_value(
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
+        authority["shell_mounts"] = hex::encode(config.mounts.runtime_binding()?).into();
         authority["host_shell"] = serde_json::json!({
             "mounts": mounts,
             "environment": config.host_shell.environment,
@@ -1783,58 +1803,30 @@ impl LocalMachine {
         }
         let protected_paths = resolve_guards(&access.base_dir, &configured_protected).await?;
 
-        let mut cache_mounts = Vec::with_capacity(args.cache_mounts.len());
-        let mut cache_targets = BTreeSet::new();
-        for mount in args.cache_mounts {
-            if !mount.target.has_root()
-                || !mount.target.starts_with("/tmp/home")
-                || mount
-                    .target
-                    .components()
-                    .any(|component| component == Component::ParentDir)
-            {
-                bail!(
-                    "internal error: cache sandbox target must stay below /tmp/home: {}",
-                    mount.target.display()
+        #[cfg(target_os = "linux")]
+        let mounts =
+            prepare_shell_mounts(args.mounts, &access, &protected_paths, &args.host_shell)?;
+        #[cfg(target_os = "linux")]
+        if args.log.developer_enabled() {
+            for mount in mounts.iter().map(PreparedMount::spec) {
+                let mode = if mount.access == MountAccess::ReadWrite {
+                    "rw"
+                } else {
+                    "ro"
+                };
+                args.log.developer(
+                    "mounts",
+                    format!(
+                        "{} -> {} ({mode})",
+                        mount.source.display(),
+                        mount.target.display()
+                    ),
                 );
             }
-            let target = lexical_normalize(&mount.target);
-            let source = match fs::canonicalize(&mount.source).await {
-                Ok(source) => source,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if !fs::metadata(&source).await?.is_dir() {
-                continue;
-            }
-            if access.overlaps_deny_read(&source)
-                || access.overlaps_deny_read(&target)
-                || protected_paths.iter().any(|protected| {
-                    paths_overlap(&source, protected) || paths_overlap(&target, protected)
-                })
-            {
-                continue;
-            }
-            let writable = mount.writable
-                && !access.overlaps_deny_write(&source)
-                && !access.overlaps_deny_write(&target);
-            if !cache_targets.insert(target.clone()) {
-                bail!(
-                    "internal error: duplicate cache sandbox target: {}",
-                    target.display()
-                );
-            }
-            #[cfg(target_os = "linux")]
-            let pinned = Arc::new(crate::secure_fs::SecureFs::open_canonical_directory(
-                &source,
-            )?);
-            cache_mounts.push(PreparedCacheMount {
-                source,
-                target,
-                writable,
-                #[cfg(target_os = "linux")]
-                pinned,
-            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        if !args.mounts.is_empty() {
+            bail!("internal error: active shell mounts require Linux Bubblewrap");
         }
 
         #[cfg(target_os = "linux")]
@@ -1843,7 +1835,7 @@ impl LocalMachine {
                 args.allow_network,
                 args.host_shell.ssh_agent,
             )?;
-            let _ = validate_shell_guards(&access, &cache_mounts, &protected_paths, &runtime)?;
+            let _ = validate_shell_guards(&access, &mounts, &protected_paths, &runtime)?;
         }
         #[cfg(target_os = "linux")]
         validate_host_mount_policy(&access, &args.host_shell, &protected_paths)?;
@@ -1901,8 +1893,8 @@ impl LocalMachine {
 
         let config = RuntimeConfig {
             access,
-            cache_mounts,
-            shell_env: args.shell_env,
+            #[cfg(target_os = "linux")]
+            mounts,
             #[cfg(target_os = "linux")]
             host_shell: args.host_shell,
             log: args.log,
@@ -1994,8 +1986,7 @@ impl LocalMachine {
             self.config.allow_network,
             self.config.host_shell.ssh_agent,
         )?;
-        let anchors =
-            validate_shell_guards(&access, &self.config.cache_mounts, &protected, &runtime)?;
+        let anchors = validate_shell_guards(&access, &self.config.mounts, &protected, &runtime)?;
         validate_host_mount_policy(&access, &self.config.host_shell, &protected)?;
         Ok(ShellGuards {
             access,
@@ -2123,13 +2114,17 @@ impl LocalMachine {
         if self.config.access.unrestricted_fs {
             return "unrestricted read+write".to_owned();
         }
+        #[cfg(target_os = "linux")]
+        let count = self.config.mounts.len();
+        #[cfg(not(target_os = "linux"))]
+        let count = 0;
         format!(
-            "read:{} write:{} deny-read:{} deny-write:{} caches:{}{}",
+            "read:{} write:{} deny-read:{} deny-write:{} mounts:{}{}",
             self.config.access.read_roots.len(),
             self.config.access.write_roots.len(),
             self.config.access.deny_rules[0],
             self.config.access.deny_rules[1],
-            self.config.cache_mounts.len(),
+            count,
             if self.config.allow_shell {
                 " + shell"
             } else {
@@ -3040,8 +3035,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -3095,8 +3089,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -3145,8 +3138,7 @@ mod tests {
                     deny_write_roots: Vec::new(),
                     unrestricted_fs: false,
                 },
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                mounts: Vec::new(),
                 #[cfg(target_os = "linux")]
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
@@ -3195,8 +3187,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -3248,8 +3239,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -3315,8 +3305,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -3376,8 +3365,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -3851,20 +3839,22 @@ mod tests {
         assert_eq!(stored_receipt_ts(&replay), Some(ts));
         assert!(has_visible_receipt_ts(&replay, ts));
 
-        let excluded = machine
-            .decorate_and_fit_tool_response(
-                "read",
-                CallToolResponse::Complete(CallToolResult::success(vec![ContentBlock::text(
-                    "filesystem",
-                )])),
-                None,
-            )
-            .unwrap();
-        let CallToolResponse::Complete(excluded) = excluded else {
-            panic!("filesystem read must complete")
-        };
-        assert_eq!(stored_receipt_ts(&excluded), None);
-        assert_eq!(excluded.content.len(), 1);
+        for name in ["read", "jobs_subscribe", "events_subscribe"] {
+            let excluded = machine
+                .decorate_and_fit_tool_response(
+                    name,
+                    CallToolResponse::Complete(CallToolResult::success(vec![ContentBlock::text(
+                        "untimestamped",
+                    )])),
+                    None,
+                )
+                .unwrap();
+            let CallToolResponse::Complete(excluded) = excluded else {
+                panic!("{name} must complete")
+            };
+            assert_eq!(stored_receipt_ts(&excluded), None, "{name}");
+            assert_eq!(excluded.content.len(), 1);
+        }
 
         for name in [
             shell_tool_name(),
@@ -3875,7 +3865,6 @@ mod tests {
             "jobs_ack",
             "jobs_send",
             "jobs_cancel",
-            "jobs_subscribe",
         ] {
             let selected = machine
                 .decorate_and_fit_tool_response(
@@ -4254,8 +4243,8 @@ mod tests {
         .unwrap();
         let config = RuntimeConfig {
             access,
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            #[cfg(target_os = "linux")]
+            mounts: Default::default(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -4318,8 +4307,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -4476,8 +4464,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -4613,8 +4600,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
             serialize: false,
@@ -4633,6 +4619,107 @@ mod tests {
             job_spool_bytes: crate::limits::DEFAULT_JOB_SPOOL_BYTES,
             protected_paths: Vec::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_mount_preparation_classifies_sources_and_checks_only_survivors() {
+        use crate::{
+            host_services::{HostMount, HostMountKind, HostShell},
+            recovery::Recovery,
+        };
+        use aw_tools::sandbox::MountRequirement::{Optional, Required};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        let missing = root.join("missing");
+        let file = root.join("file");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(&file, "not a directory").unwrap();
+        let denied = root.join("denied");
+        std::fs::create_dir(&denied).unwrap();
+        let mut config = sandboxed_config(&root, vec![denied.clone()]);
+        config.access.deny_write_roots.push(source.clone());
+        let policy = AccessPolicy::from_spec(config.access).unwrap();
+        let grant = SandboxMountSpec {
+            source: source.clone(),
+            target: "/tmp/home/data".into(),
+            access: MountAccess::ReadWrite,
+            requirement: Required,
+            env: [("SHARED".into(), "effective".into())].into(),
+        };
+        let host = HostShell {
+            mounts: vec![
+                HostMount::new(
+                    file.clone(),
+                    "/tmp/home/.config/git/config".into(),
+                    HostMountKind::RegularFile,
+                )
+                .unwrap(),
+            ],
+            environment: vec![("FIXED".into(), "host".into())],
+            ..Default::default()
+        };
+        let prepare = |specs| prepare_shell_mounts(specs, &policy, &[], &host);
+        let failure = |specs| Recovery::of(&prepare(specs).unwrap_err());
+        let mut other = SandboxMountSpec {
+            source: missing,
+            target: "/tmp/home/data/child".into(),
+            env: [("SHARED".into(), "skipped".into())].into(),
+            ..grant.clone()
+        };
+        assert_eq!(
+            failure(vec![other.clone()]),
+            Recovery::Runtime {
+                reset_backoff: false
+            }
+        );
+        other.source = denied;
+        assert_eq!(failure(vec![other.clone()]), Recovery::Operator);
+        other.source = file;
+        assert_eq!(failure(vec![other.clone()]), Recovery::Operator);
+        other.requirement = Optional;
+        let prepared = prepare(vec![other, grant.clone()]).unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].spec().access, MountAccess::ReadOnly);
+        assert_eq!(
+            prepared.environment().collect::<Vec<_>>(),
+            [("SHARED", "effective")]
+        );
+        // Even a downgraded target cannot be overlaid by the later host
+        // deny-write rebind. No need to open the guest path on this host.
+        let mut broad = policy.clone();
+        broad.read_roots.push("/tmp/home".into());
+        broad.write_roots.push("/tmp/home".into());
+        broad.deny_write_roots.push(grant.target.clone());
+        let guard_error = validate_shell_guards(
+            &broad,
+            &prepared,
+            &[],
+            &tools::shell::RuntimeLayout::default(),
+        )
+        .unwrap_err();
+        assert!(
+            guard_error.to_string().contains("would shadow"),
+            "{guard_error}"
+        );
+        let protected =
+            prepare_shell_mounts(vec![grant.clone()], &policy, &[source], &host).unwrap_err();
+        assert_eq!(Recovery::of(&protected), Recovery::Operator);
+        assert_eq!(
+            failure(vec![grant.clone(), grant.clone()]),
+            Recovery::Process
+        );
+        let mut conflict = grant.clone();
+        conflict.target = "/tmp/home/.config".into();
+        assert_eq!(failure(vec![conflict.clone()]), Recovery::Operator);
+        conflict.target = "/tmp/home/other".into();
+        conflict.env.insert("FIXED".into(), "different".into());
+        assert_eq!(failure(vec![conflict.clone()]), Recovery::Operator);
+        conflict.env.clear();
+        conflict.target = "/tmp/home/data/nested".into();
+        assert_eq!(failure(vec![grant, conflict]), Recovery::Operator);
     }
 
     /// Existing canonical file/directory guards can be made lifetime-stable
@@ -4689,7 +4776,7 @@ mod tests {
         let runtime = tools::shell::RuntimeLayout::for_shell(false, false).unwrap();
         let anchors = validate_shell_guards(
             &prepared.config.access,
-            &prepared.config.cache_mounts,
+            &prepared.config.mounts,
             &prepared.config.protected_paths,
             &runtime,
         )

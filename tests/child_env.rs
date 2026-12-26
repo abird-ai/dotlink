@@ -1,4 +1,4 @@
-//! Tool commands never inherit supervisor variables or dotlink credentials.
+//! Shell environment isolation and explicit, sandbox-only mount grants.
 #![cfg(unix)]
 
 use std::{
@@ -80,6 +80,65 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandboxed_shell_uses_only_the_winning_mounts_and_environment() {
+    if std::env::var_os("DOTLINK_TEST_BWRAP").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let work = home.join("project");
+    let input = home.join("input");
+    let output = home.join("output");
+    for dir in [&work, &input, &output] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(input.join("value"), "mounted").unwrap();
+    let config = home.join("profile.jsonc");
+    std::fs::write(&config, json!({
+        "version": 13,
+        "transports": {"openai": false, "stdio": true},
+        "permissions": {"default_allow": true},
+        "mounts": [
+            {"source": input, "target": "/tmp/home/data/input", "env": {"INPUT": "/tmp/home/data/input"}},
+            {"source": home.join("absent"), "target": "/tmp/home/data/output", "env": {"STALE": "old"}}
+        ]
+    }).to_string()).unwrap();
+    let mut server = Server::spawn(
+        Command::new(env!("CARGO_BIN_EXE_dotlink"))
+            .args(["--stdio", "--allow-shell", "--mount"])
+            .arg(format!("{}:/tmp/home/data/output:rw", output.display()))
+            .current_dir(&work)
+            .env("DOTLINK_CONFIG_FILE", &config)
+            .env(
+                "DOTLINK_MOUNTS",
+                format!("{}:/tmp/home/data/output:ro", input.display()),
+            )
+            .env_remove("DOTLINK_CACHES")
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache")),
+    );
+    server.handshake();
+    let script = r#"set -eu
+        test -z "${STALE+x}"
+        if (echo changed > "$INPUT/value") 2>/dev/null; then exit 5; fi
+        printf '%s' "$(<"$INPUT/value")" > /tmp/home/data/output/result
+    "#;
+    server.send(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"bash","arguments":{"command":script}
+        }}),
+    );
+    let response = server.response(2);
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(std::fs::read(output.join("result")).unwrap(), b"mounted");
+    assert_eq!(std::fs::read(input.join("value")).unwrap(), b"mounted");
 }
 
 #[test]

@@ -47,7 +47,7 @@ dotlink
 
 Setup is transactional: choose `0`, `none`, or `cancel` to exit successfully without writing anything. Re-running `--setup` on an existing profile uses its current values as defaults; secret prompts show only `[existing key]`, and blank input keeps the stored key.
 
-Compatible older profile schemas are migrated forward automatically in memory. In particular, schema v9 loads directly as v10 because the v10 fields are additive/defaulted; the profile is written as the current schema the next time it is edited or saved. Newer schemas are never guessed, and older configs that need an explicit security decision—such as newly protected public ingress—fail with the specific setting that must be updated.
+Profiles from v9 through v12 migrate to schema v13 in memory. The next edit or save writes v13. Unsupported versions are rejected, and settings that need an explicit security decision—such as newly protected public ingress—must be updated before startup.
 
 The launch directory is readable by default. Add capabilities only when needed:
 
@@ -90,7 +90,7 @@ dotlink v0.14.3
 • Profile    aw
 • Transports openai
 • Tunnel     tunnel_…
-• Access     read:2 write:1 deny-read:0 deny-write:0 caches:0 + shell
+• Access     read:2 write:1 deny-read:0 deny-write:0 mounts:0 + shell
 • Sandbox    Bubblewrap
 • Network    enabled
 • Logging    TOOL
@@ -293,7 +293,7 @@ Local MCP clients ── stdio/HTTP ─────┘
                                       └─ shell → Bubblewrap on Linux
 ~~~
 
-Profiles persist transports, path grants/denies, shell/network policy, HTTP/ngrok options, and approved developer caches. Enabled profile transports start automatically; CLI flags add or suppress local transports for one run.
+Profiles persist transports, path grants/denies, shell/network policy, HTTP/ngrok options, developer caches, and shell mounts. Enabled profile transports start automatically; CLI flags add or suppress local transports for one run.
 
 ### Default security
 
@@ -303,7 +303,7 @@ launch-directory write   OFF
 extra filesystem paths   OFF
 shell                    OFF
 shell network            OFF
-shared developer caches  OFF
+shell mounts and caches  OFF
 KVM / GPU devices        OFF
 public HTTP ingress      OFF
 unsandboxed host mode    OFF
@@ -323,7 +323,18 @@ Targets are canonicalized before checks; create targets canonicalize their neare
 
 ### Linux sandbox
 
-With `--allow-shell`, Bash runs inside Bubblewrap by default. Read grants mount RO, read+write grants mount RW, denied paths are masked or downgraded, networking is isolated unless `--allow-network` is granted, credentials stay hidden, and only approved developer caches/Nix runtime paths are exposed. See `docs/SECURITY.md` for the full sandbox model.
+With `--allow-shell`, Bash runs inside Bubblewrap by default. Read grants mount RO, read+write grants mount RW, denied paths are masked or downgraded, and networking is isolated unless `--allow-network` is granted. See the [security model](docs/SECURITY.md).
+
+To share a host directory with Bash without granting native MCP file access:
+
+~~~bash
+dotlink --allow-shell --mount /srv/reference:/tmp/home/reference
+~~~
+
+The mount is read-only by default. Append `:rw` to allow changes to the host
+files. Unlike optional developer caches, explicit mounts are required. See
+[shell mounts](.agents/docs/configuration.md#shell-mounts) for profile `mounts`,
+`DOTLINK_MOUNTS`, and how to replace a cache at the same target.
 
 ### Full unsandboxed access
 
@@ -513,6 +524,9 @@ DEVELOPER CACHES (discovered paths; bare flag = ro, =rw enables writes)
 --allow-cache-go-build[=ro|rw]         --allow-cache-maven[=ro|rw]
 --allow-cache-gradle[=ro|rw]           --allow-cache-sccache[=ro|rw]
 --allow-cache-ccache[=ro|rw]
+
+SHELL MOUNTS (Linux Bubblewrap only; default ro)
+--mount SOURCE:TARGET[:ro|rw]   repeatable; last mount wins per target below /tmp/home
 
 OUTPUT & DIAGNOSTICS
 --list-tools                    show tools exposed by the effective policy

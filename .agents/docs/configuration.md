@@ -1,6 +1,6 @@
 # Configuration reference
 
-Current profile schema: **v12**. Explicit in-memory migrations support v9 → v10 → v11 → v12. Migrate raw JSON before strict unknown-field decoding; newer or unsupported older versions fail closed. The next successful profile save writes v12.
+Profile schema: **v13**. Dotlink migrates v9 → v10 → v11 → v12 → v13 in memory before strict decoding. Unknown fields and unsupported versions are rejected. The new `mounts` list defaults to empty; the next successful profile save writes v13.
 
 ## Files
 
@@ -39,9 +39,13 @@ rename and recreate it while a command is running, bypassing a pathname mask.
 Narrow the grant to the intended directory excluding sensitive paths, disable
 shell in this profile, or use native `read`/`edit`/`patch` tools, whose denies
 are enforced at each operation. Deny paths outside exposed host mounts remain
-valid. The automatically bound shell runtime directories are checked as well: a protected file within any runtime bind is an invalid shell policy, even without an explicit filesystem grant. User-controlled implicit aliases carry a trusted-target rule: `~/.nix-profile` must canonicalize below `/nix/store` or shell preparation fails. Runtime aliases and mount assembly use the exact same validated layout. Runtime and cache/host
-integrations retain their separate protections.
-Cache and host remapping cannot bypass protected or denied roots; cache deny-write overlap downgrades the complete cache to read-only. Linux cache sources are pinned once during `PreparedMachine` construction, fingerprinted from that descriptor, and mounted by cloning the same descriptor. Descriptor identity reads are fail-closed: an already-pinned cache/host/root whose native identity cannot be read aborts preparation rather than entering the fingerprint with unknown fields. Each command verifies the configured cache pathname still names the same canonical path/inode before launch.
+valid. The automatically bound shell runtime directories are checked as well: a protected file within any runtime bind is an invalid shell policy, even without an explicit filesystem grant. User-controlled implicit aliases carry a trusted-target rule: `~/.nix-profile` must canonicalize below `/nix/store` or shell preparation fails. Runtime aliases and mount assembly use the exact same validated layout.
+
+[Shell mounts](#shell-mounts) and host integrations cannot bypass protected or
+denied roots. On Linux, dotlink fingerprints pinned descriptors at startup and
+fails closed if their identity is unreadable. Before each command, it checks
+that each mount still names the prepared canonical path and directory identity.
+Restart dotlink to authorize a replacement directory.
 
 Profiles are JSONC: comments and trailing commas are allowed. OpenAI Runtime keys are stored separately and never serialized into the profile. The optional `runtime_key_revision` and `owner_password_revision` fields are opaque selectors: setup stages immutable credential generations before atomically selecting them with the JSONC rename. A crash before selection keeps the previous key and owner password live; legacy profiles without selectors keep using `runtime[.<profile>].key` and the original OAuth owner hash. After a durable credential rotation, obsolete generations are pruned, retaining the active and immediately preceding secrets; unrelated profile edits do not retire credentials potentially in use by running processes. Failed cleanup warns but never turns an already-committed edit into an error. Legacy profiles continue to load unchanged. A missing, empty, oversized, special or unreadable selected Runtime key fails closed when OpenAI executes, but profile inspection/mutation remains usable and can atomically replace it. Interrupted profile deletion is retryable even when only orphaned generated keys remain. OAuth owner-password hashes, approved DCR clients, and hashed refresh grants are stored in the private OAuth state file rather than JSONC. On Unix dotlink-owned config/state directories are mode `0700` and private files are `0600`.
 
@@ -91,7 +95,7 @@ For OpenAI Tunnel setup, either create/manage the tunnel yourself at <https://pl
 
 ```jsonc
 {
-  "version": 12,
+  "version": 13,
   "transports": {
     "openai": false,
     "stdio": false,
@@ -129,6 +133,14 @@ For OpenAI Tunnel setup, either create/manage the tunnel yourself at <https://pl
       "kind": "npm",
       "path": "/home/me/.npm",
       "mode": "read_only"
+    }
+  ],
+  "mounts": [
+    {
+      "source": "/srv/reference",
+      "target": "/tmp/home/reference",
+      "mode": "ro",
+      "env": {"REFERENCE_DIR": "/tmp/home/reference"}
     }
   ],
   "tunnel_id": null,
@@ -269,7 +281,7 @@ Allow rules are additive. Deny rules win. Bare path flags target the launch dire
 --unrestricted
 ```
 
-`--allow-rw=/` grants root filesystem read+write but does not disable Bubblewrap or enable shell/network. With `--allow-shell` it is an intentional private-path isolation opt-out for the sandboxed shell (separate network, host-service and PID controls remain). Ordinary broad grants such as `$HOME` do not require excluding dotlink's own state: existing canonical protected files/directories become stable leaf mountpoints (masked or read-only) and their mutable ancestor chain is internally namespace-anchored so ordinary writes remain usable. Protected descendants beneath a guarded directory collapse to that parent guard. Missing guard names and symlink spellings remain fail-closed beneath overlapping live binds. `--unrestricted` is the preferred one-flag full-host mode (root RW + shell + network + no sandbox); the legacy `--allow-all --no-sandbox` pair is exactly equivalent. Explicit deny rules are incompatible with full-host mode. Saved and CLI sandbox-only cache/Nix/Git/SSH/KVM/GPU grants are redundant under `--unrestricted`: the shell uses the host environment directly, without separate discovery, mounts, or sandbox cache remapping.
+`--allow-rw=/` grants root filesystem read+write but does not disable Bubblewrap or enable shell/network. With `--allow-shell` it is an intentional private-path isolation opt-out for the sandboxed shell (separate network, host-service and PID controls remain). Ordinary broad grants such as `$HOME` do not require excluding dotlink's own state: existing canonical protected files/directories become stable leaf mountpoints (masked or read-only) and their mutable ancestor chain is internally namespace-anchored so ordinary writes remain usable. Protected descendants beneath a guarded directory collapse to that parent guard. Missing guard names and symlink spellings remain fail-closed beneath overlapping live binds. `--unrestricted` is the preferred one-flag full-host mode (root RW + shell + network + no sandbox); the legacy `--allow-all --no-sandbox` pair is exactly equivalent. Explicit deny rules are incompatible with full-host mode. Under `--unrestricted` the shell uses the host environment directly, without sandbox mounts, cache discovery, or separate Nix/Git/SSH/KVM/GPU grants.
 
 Shell access requires at least one readable directory.
 
@@ -308,9 +320,9 @@ fails startup; a stale inherited `SSH_AUTH_SOCK` may fall back to GCR. See
 ## Hardware acceleration
 
 Linux Bubblewrap supports `--allow-kvm` and repeatable
-`--allow-gpu=amd`/`--allow-gpu=nvidia`. Profile schema v10 has additive,
-default-disabled `permissions.allow_kvm: bool` and
-`permissions.allow_gpu: ["amd", "nvidia"]` fields. Persist with
+`--allow-gpu=amd`/`--allow-gpu=nvidia`. The profile fields
+`permissions.allow_kvm: bool` and `permissions.allow_gpu: ["amd", "nvidia"]`
+are disabled by default. Persist with
 `dotlink profile enable/disable <name> kvm|gpu-amd|gpu-nvidia` or opt in
 during guided setup. Runtime discovery requires real matching character
 devices; DRM render/card nodes are matched by kernel PCI vendor ID before
@@ -327,10 +339,47 @@ Use `--allow-cache-cargo-registry[=ro|rw]`,
 `--allow-cache-cargo-git[=ro|rw]`, `--allow-cache-npm[=ro|rw]`, and analogous
 flags for `pnpm`, `yarn`, `pip`, `uv`, `go-mod`, `go-build`, `maven`, `gradle`,
 `sccache`, and `ccache`. Bare flags default to `ro`; `=rw` opts into writes.
-Every explicit CLI flag uses the same detected source as onboarding; a
-requested cache whose directory does not exist is skipped with a warning
-rather than failing startup, so a service configured for a cache that has not
-been created yet still starts. A CLI-selected mode overrides
-the persisted mode for that cache for one run.
+Omit `caches[].path` to use discovery. For each family, CLI flags override
+`DOTLINK_CACHES` (e.g. `cargo-registry:rw,go-mod:ro`), then profile defaults.
+Each approved cache supplies an optional shell mount with its target and tool
+environment, such as `CARGO_HOME` for the Cargo caches.
 
-Cache grants are shell-only. They never expand MCP read/write roots. Deny rules are re-applied to cache sources before mounting; a write deny downgrades a matching RW cache to RO and a read deny removes it.
+## Shell mounts
+
+Use the top-level `mounts` list in the [profile example](#schema), repeat
+`--mount SOURCE:TARGET[:ro|rw]`, or set `DOTLINK_MOUNTS` to a comma-separated
+list of the same specs. The default is `ro`; `rw` permits host writes. Only
+profile entries can supply `env`. The short forms trim surrounding spaces;
+use the profile for paths with significant outer spaces, `:` or `,`. For a
+[NixOS service](nixos-service.md#shell-mounts), use `settings.mounts` or
+`environment.DOTLINK_MOUNTS`.
+
+- `source` must be an absolute host directory other than the filesystem root.
+  `target` must be a clean absolute POSIX path strictly below `/tmp/home` on
+  every config host: no empty, `.` or `..` components or trailing slash.
+  Both paths reject control bytes, including NUL.
+- **Last declaration per target wins:** caches (even CLI-selected) → profile
+  `mounts` → `DOTLINK_MOUNTS` → `--mount`. Replacement keeps the first position
+  but inherits nothing. For example, `--mount /srv/npm:/tmp/home/.npm` replaces
+  a cache at that target with a required read-only mount and drops its `env`.
+- Targets cannot nest or overlap fixed integrations such as Git or Nix config
+  files. `env` maps ASCII shell identifiers to strings without NUL. `HOME`,
+  `PATH`, `TMPDIR`, `USER`, `LANG`, `LC_ALL` and `TERM` are reserved.
+  Mounts and integrations may share a name only if the values agree.
+  Never put secrets in `env`.
+
+Profile validation checks `mounts` even for absent sources, plus caches with
+existing explicit paths. Errors identify entries such as `mounts[0]` or
+`caches[1]`. Both `DOTLINK_MOUNTS` and `DOTLINK_CACHES` must be valid UTF-8
+and parse even when inactive. Mounts do not enable shell or expand native MCP
+access. Without a Linux Bubblewrap shell, explicit mounts are inactive and
+reported once at startup.
+
+With the sandbox active, a bad layout, a non-directory source or a required
+mount blocked by a read deny or protected path is a configuration error
+(`CONFIG`/78). A temporarily missing, unreadable or unpinnable required source
+triggers in-process retries with backoff, never a fallback. An unavailable cache is
+skipped with a warning; a blocked cache is skipped with a debug diagnostic.
+A write deny makes the whole mount read-only. A later deny-write bind that
+would shadow a remap is refused. The final layout and environment are checked after skips;
+`-vv` shows the resolved mounts at startup.

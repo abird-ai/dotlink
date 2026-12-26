@@ -1557,7 +1557,7 @@ fn resolve_shell_guards(config: &RuntimeConfig) -> Result<ShellGuards> {
     let access = config.access.refreshed()?;
     let protected = guard_identities(&access.base_dir, &config.protected_paths)?;
     let runtime = RuntimeLayout::for_shell(config.allow_network, config.host_shell.ssh_agent)?;
-    let anchors = validate_shell_guards(&access, &config.cache_mounts, &protected, &runtime)?;
+    let anchors = validate_shell_guards(&access, &config.mounts, &protected, &runtime)?;
     validate_host_mount_policy(&access, &config.host_shell, &protected)?;
     Ok(ShellGuards {
         access,
@@ -1734,41 +1734,46 @@ impl ShellRuntime {
             Device,
             ExecutableData,
         }
-        let mut bind_fd =
-            |command: &mut Command, source: std::fs::File, dest: &Path, kind: BindFdKind| {
-                let descriptor = std::os::fd::AsRawFd::as_raw_fd(&source);
-                match kind {
-                    BindFdKind::Device => {
-                        // Bubblewrap's regular binds set MS_NODEV, making opened
-                        // device nodes unusable. --dev-bind preserves character
-                        // device access; the source is the already-pinned FD,
-                        // never a mutable host pathname.
-                        command
-                            .arg("--dev-bind")
-                            .arg(format!("/proc/self/fd/{descriptor}"))
-                            .arg(dest);
-                    }
-                    BindFdKind::ExecutableData => {
-                        command
-                            .arg("--perms")
-                            .arg("0500")
-                            .arg("--ro-bind-data")
-                            .arg(descriptor.to_string())
-                            .arg(dest);
-                    }
-                    BindFdKind::ReadOnly | BindFdKind::ReadWrite => {
-                        command
-                            .arg(if matches!(kind, BindFdKind::ReadWrite) {
-                                "--bind-fd"
-                            } else {
-                                "--ro-bind-fd"
-                            })
-                            .arg(descriptor.to_string())
-                            .arg(dest);
-                    }
+        fn bind_fd(
+            mount_fds: &mut Vec<std::fs::File>,
+            command: &mut Command,
+            source: std::fs::File,
+            dest: &Path,
+            kind: BindFdKind,
+        ) {
+            let descriptor = std::os::fd::AsRawFd::as_raw_fd(&source);
+            match kind {
+                BindFdKind::Device => {
+                    // Bubblewrap's regular binds set MS_NODEV, making opened
+                    // device nodes unusable. --dev-bind preserves character
+                    // device access; the source is the already-pinned FD,
+                    // never a mutable host pathname.
+                    command
+                        .arg("--dev-bind")
+                        .arg(format!("/proc/self/fd/{descriptor}"))
+                        .arg(dest);
                 }
-                mount_fds.push(source);
-            };
+                BindFdKind::ExecutableData => {
+                    command
+                        .arg("--perms")
+                        .arg("0500")
+                        .arg("--ro-bind-data")
+                        .arg(descriptor.to_string())
+                        .arg(dest);
+                }
+                BindFdKind::ReadOnly | BindFdKind::ReadWrite => {
+                    command
+                        .arg(if matches!(kind, BindFdKind::ReadWrite) {
+                            "--bind-fd"
+                        } else {
+                            "--ro-bind-fd"
+                        })
+                        .arg(descriptor.to_string())
+                        .arg(dest);
+                }
+            }
+            mount_fds.push(source);
+        }
 
         command
             .arg("--die-with-parent")
@@ -1803,7 +1808,13 @@ impl ShellRuntime {
             for path in &guards.runtime.binds {
                 prepare_mount_target_dirs(&mut command, path);
                 let source = crate::secure_fs::SecureFs::pin_canonical(path)?;
-                bind_fd(&mut command, source, path, BindFdKind::ReadOnly);
+                bind_fd(
+                    &mut mount_fds,
+                    &mut command,
+                    source,
+                    path,
+                    BindFdKind::ReadOnly,
+                );
             }
             for (alias, canonical) in &guards.runtime.links {
                 prepare_parent_dirs(&mut command, alias);
@@ -1833,6 +1844,7 @@ impl ShellRuntime {
             prepare_mount_target_dirs(&mut command, &path);
             let source = self.secure_fs.open_directory(&path)?;
             bind_fd(
+                &mut mount_fds,
                 &mut command,
                 source,
                 &path,
@@ -1844,25 +1856,15 @@ impl ShellRuntime {
             );
         }
 
-        for cache in &self.config.cache_mounts {
-            prepare_directory_mount_target(&mut command, &cache.target);
-            let source = cache.pinned.try_clone()?;
-            bind_fd(
-                &mut command,
-                source,
-                &cache.target,
-                if cache.writable {
-                    BindFdKind::ReadWrite
-                } else {
-                    BindFdKind::ReadOnly
-                },
-            );
-        }
+        let mut args = Vec::new();
+        self.config.mounts.append_bwrap(&mut args, &mut mount_fds)?;
+        command.args(args);
 
         for mount in &self.config.host_shell.mounts {
             prepare_mount_target_dirs(&mut command, &mount.target);
             let source = mount.pinned.try_clone()?;
             bind_fd(
+                &mut mount_fds,
                 &mut command,
                 source,
                 &mount.target,
@@ -1881,6 +1883,7 @@ impl ShellRuntime {
         // `/proc/self/fd/<memfd>` mount sources.
         prepare_mount_target_dirs(&mut command, shell.path());
         bind_fd(
+            &mut mount_fds,
             &mut command,
             shell.open_snapshot_reader()?,
             shell.path(),
@@ -1892,15 +1895,18 @@ impl ShellRuntime {
         // whether a host path is momentarily present. The following masks
         // remain defense in depth for other sandbox-visible sources.
         for denied in existing_canonical(&access.deny_write_roots)? {
-            if access.denied_read(&denied)
-                || !access.grant_read(&denied)
-                || !access.grant_write(&denied)
-            {
+            if !access.needs_readonly_rebind(&denied) {
                 continue;
             }
             prepare_mount_target_dirs(&mut command, &denied);
             let source = crate::secure_fs::SecureFs::pin_canonical(&denied)?;
-            bind_fd(&mut command, source, &denied, BindFdKind::ReadOnly);
+            bind_fd(
+                &mut mount_fds,
+                &mut command,
+                source,
+                &denied,
+                BindFdKind::ReadOnly,
+            );
         }
 
         // Masks follow every mount above: runtime, grant, cache and host
@@ -1950,7 +1956,7 @@ impl ShellRuntime {
             }
         }
 
-        for (name, value) in &self.config.shell_env {
+        for (name, value) in self.config.mounts.environment() {
             command.arg("--setenv").arg(name).arg(value);
         }
         for (name, value) in &self.config.host_shell.environment {
@@ -3087,12 +3093,6 @@ fn mask_path(command: &mut Command, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn prepare_directory_mount_target(command: &mut Command, path: &Path) {
-    prepare_mount_target_dirs(command, path);
-    command.arg("--dir").arg(path);
-}
-
 /// Create the sandbox directories a mount at `path` needs: the path itself
 /// for a directory, else only its parents.
 #[cfg(target_os = "linux")]
@@ -3224,12 +3224,47 @@ mod tests {
     use tokio::sync::RwLock;
 
     use crate::logging::LogConfig;
-    #[cfg(target_os = "linux")]
-    use crate::mcp::PreparedCacheMount;
     use crate::mcp::{
         AccessNeed, AccessPolicy, AccessSpec, LocalMachine, MachineConfig, PreparedLaunchers,
-        RuntimeConfig, SandboxCacheMount, TransportContextToken,
+        RuntimeConfig, TransportContextToken,
     };
+    #[cfg(target_os = "linux")]
+    use aw_tools::sandbox::{
+        MountAccess::{self, ReadOnly, ReadWrite},
+        MountRequirement, SandboxMountSpec,
+    };
+
+    #[cfg(target_os = "linux")]
+    fn cache_mount(source: PathBuf, target: &str, access: MountAccess) -> SandboxMountSpec {
+        SandboxMountSpec {
+            source,
+            target: target.into(),
+            access,
+            requirement: MountRequirement::Optional,
+            env: Default::default(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cargo_mounts(registry: PathBuf, git: PathBuf) -> Vec<SandboxMountSpec> {
+        let mut mounts = vec![
+            cache_mount(registry, "/tmp/home/.cargo/registry", ReadOnly),
+            cache_mount(git, "/tmp/home/.cargo/git", ReadWrite),
+        ];
+        for mount in &mut mounts {
+            mount
+                .env
+                .insert("CARGO_HOME".into(), "/tmp/home/.cargo".into());
+        }
+        mounts
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pinned(mounts: Vec<SandboxMountSpec>) -> aw_tools::sandbox_linux::PreparedMounts {
+        crate::mount_layout()
+            .prepare(mounts, |m, _| Some(m.access), |_, e| panic!("{e}"))
+            .unwrap()
+    }
 
     fn raw(bytes: usize) -> aw_tools::budget::RawPageBytes {
         aw_tools::budget::RawPageBytes::new(bytes).expect("test raw page budget")
@@ -3269,8 +3304,8 @@ mod tests {
             shared_fs: crate::mcp::shared_fs::prepare_root_for_test(&root).unwrap(),
             config: RuntimeConfig {
                 access,
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                #[cfg(target_os = "linux")]
+                mounts: Default::default(),
                 #[cfg(target_os = "linux")]
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
@@ -3998,8 +4033,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -5758,8 +5792,8 @@ mod tests {
                     unrestricted_fs: false,
                 })
                 .unwrap(),
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                #[cfg(target_os = "linux")]
+                mounts: Default::default(),
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
                 allow_shell: true,
@@ -6140,11 +6174,11 @@ mod tests {
 
         let mut machine = sandbox_machine(&root, Vec::new());
         machine.config.access.write_roots.clear();
-        machine.config.cache_mounts = vec![PreparedCacheMount::for_test(
+        machine.config.mounts = pinned(vec![cache_mount(
             cache.clone(),
-            PathBuf::from("/tmp/home/.cache/shared"),
-            true,
-        )];
+            "/tmp/home/.cache/shared",
+            ReadWrite,
+        )]);
         machine.config.protected_paths = vec![alias.clone(), safe];
         let initial = machine
             .shell_guards()
@@ -6163,7 +6197,7 @@ mod tests {
             .bubblewrap_command(Path::new("/bin/bash"), &root, "true")
             .expect_err("the current symlink target must be checked on every command");
         assert!(
-            error.to_string().contains("cache mount")
+            error.to_string().contains("shell mount")
                 || error.to_string().contains("readable shell mount"),
             "{error}"
         );
@@ -6258,6 +6292,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn filesystem_denies_override_cache_grants() {
         let project = tempfile::tempdir().unwrap();
@@ -6301,39 +6336,30 @@ mod tests {
                 ],
                 unrestricted_fs: false,
             },
-            cache_mounts: vec![
-                SandboxCacheMount {
-                    source: denied_read,
-                    target: PathBuf::from("/tmp/home/.cache/read-denied"),
-                    writable: true,
-                },
-                SandboxCacheMount {
-                    source: read_cache_ancestor,
-                    target: PathBuf::from("/tmp/home/.cache/read-ancestor"),
-                    writable: true,
-                },
-                SandboxCacheMount {
-                    source: read_cache_descendant,
-                    target: PathBuf::from("/tmp/home/.cache/read-descendant"),
-                    writable: true,
-                },
-                SandboxCacheMount {
-                    source: denied_write,
-                    target: PathBuf::from("/tmp/home/.cache/write-denied"),
-                    writable: true,
-                },
-                SandboxCacheMount {
-                    source: write_cache_ancestor,
-                    target: PathBuf::from("/tmp/home/.cache/write-ancestor"),
-                    writable: true,
-                },
-                SandboxCacheMount {
-                    source: write_cache_descendant,
-                    target: PathBuf::from("/tmp/home/.cache/write-descendant"),
-                    writable: true,
-                },
+            mounts: vec![
+                cache_mount(denied_read, "/tmp/home/.cache/read-denied", ReadWrite),
+                cache_mount(
+                    read_cache_ancestor,
+                    "/tmp/home/.cache/read-ancestor",
+                    ReadWrite,
+                ),
+                cache_mount(
+                    read_cache_descendant,
+                    "/tmp/home/.cache/read-descendant",
+                    ReadWrite,
+                ),
+                cache_mount(denied_write, "/tmp/home/.cache/write-denied", ReadWrite),
+                cache_mount(
+                    write_cache_ancestor,
+                    "/tmp/home/.cache/write-ancestor",
+                    ReadWrite,
+                ),
+                cache_mount(
+                    write_cache_descendant,
+                    "/tmp/home/.cache/write-descendant",
+                    ReadWrite,
+                ),
             ],
-            shell_env: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -6356,13 +6382,13 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(machine.config.cache_mounts.len(), 3);
+        assert_eq!(machine.config.mounts.len(), 3);
         assert_eq!(
             machine
                 .config
-                .cache_mounts
+                .mounts
                 .iter()
-                .map(|mount| mount.target.clone())
+                .map(|mount| mount.spec().target.clone())
                 .collect::<Vec<_>>(),
             [
                 PathBuf::from("/tmp/home/.cache/write-denied"),
@@ -6373,13 +6399,14 @@ mod tests {
         assert!(
             machine
                 .config
-                .cache_mounts
+                .mounts
                 .iter()
-                .all(|mount| !mount.writable),
+                .all(|mount| mount.spec().access == ReadOnly),
             "deny-write overlap in either direction must downgrade caches to read-only"
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn protected_cache_source_is_not_exposed_at_a_remapped_target() {
         let project = tempfile::tempdir().unwrap();
@@ -6398,12 +6425,11 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: vec![SandboxCacheMount {
-                source: cache_root,
-                target: PathBuf::from("/tmp/home/.cache/remapped"),
-                writable: false,
-            }],
-            shell_env: Vec::new(),
+            mounts: vec![cache_mount(
+                cache_root,
+                "/tmp/home/.cache/remapped",
+                ReadOnly,
+            )],
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -6427,11 +6453,12 @@ mod tests {
         .unwrap();
 
         assert!(
-            machine.config.cache_mounts.is_empty(),
+            machine.config.mounts.is_empty(),
             "a cache ancestor must not remap a protected descendant"
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cache_mounts_do_not_expand_mcp_filesystem_access() {
         let project = tempfile::tempdir().unwrap();
@@ -6448,12 +6475,11 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: vec![SandboxCacheMount {
-                source: cache_root.clone(),
-                target: PathBuf::from("/tmp/home/.cargo/registry"),
-                writable: true,
-            }],
-            shell_env: vec![("CARGO_HOME".to_owned(), "/tmp/home/.cargo".to_owned())],
+            mounts: vec![cache_mount(
+                cache_root.clone(),
+                "/tmp/home/.cargo/registry",
+                ReadWrite,
+            )],
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -6507,12 +6533,11 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: vec![SandboxCacheMount {
-                source: cache.clone(),
-                target: PathBuf::from("/tmp/home/.cache/test"),
-                writable: true,
-            }],
-            shell_env: Vec::new(),
+            mounts: vec![cache_mount(
+                cache.clone(),
+                "/tmp/home/.cache/test",
+                ReadWrite,
+            )],
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
             serialize: false,
@@ -6531,12 +6556,12 @@ mod tests {
         })
         .await
         .unwrap();
-        let pinned_before = machine.config.cache_mounts[0].pinned.metadata().unwrap();
+        let pinned_before = machine.config.mounts[0].file().metadata().unwrap();
         std::fs::rename(&cache, &old).unwrap();
         std::fs::create_dir(&cache).unwrap();
         std::fs::write(cache.join("replacement"), b"new").unwrap();
         let replacement = std::fs::metadata(&cache).unwrap();
-        let pinned_after = machine.config.cache_mounts[0].pinned.metadata().unwrap();
+        let pinned_after = machine.config.mounts[0].file().metadata().unwrap();
         assert_eq!(pinned_before.dev(), pinned_after.dev());
         assert_eq!(pinned_before.ino(), pinned_after.ino());
         assert_ne!(pinned_after.ino(), replacement.ino());
@@ -6545,7 +6570,7 @@ mod tests {
             .err()
             .expect("replaced cache source must fail closed");
         assert!(
-            error.to_string().contains("cache source changed"),
+            error.to_string().contains("mount source changed"),
             "{error}"
         );
 
@@ -6556,7 +6581,7 @@ mod tests {
             .err()
             .expect("symlink-back cache source must also fail closed");
         assert!(
-            error.to_string().contains("cache source changed"),
+            error.to_string().contains("mount source changed"),
             "{error}"
         );
     }
@@ -6585,19 +6610,7 @@ mod tests {
                     unrestricted_fs: false,
                 })
                 .unwrap(),
-                cache_mounts: vec![
-                    PreparedCacheMount::for_test(
-                        read_only.clone(),
-                        PathBuf::from("/tmp/home/.cargo/registry"),
-                        false,
-                    ),
-                    PreparedCacheMount::for_test(
-                        read_write.clone(),
-                        PathBuf::from("/tmp/home/.cargo/git"),
-                        true,
-                    ),
-                ],
-                shell_env: vec![("CARGO_HOME".to_owned(), "/tmp/home/.cargo".to_owned())],
+                mounts: pinned(cargo_mounts(read_only.clone(), read_write.clone())),
                 #[cfg(target_os = "linux")]
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
@@ -6675,8 +6688,8 @@ mod tests {
                     unrestricted_fs: false,
                 })
                 .unwrap(),
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                #[cfg(target_os = "linux")]
+                mounts: Default::default(),
                 #[cfg(target_os = "linux")]
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
@@ -6796,8 +6809,8 @@ mod tests {
                     unrestricted_fs: false,
                 })
                 .unwrap(),
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                #[cfg(target_os = "linux")]
+                mounts: Default::default(),
                 #[cfg(target_os = "linux")]
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
@@ -6938,8 +6951,8 @@ mod tests {
                     unrestricted_fs: false,
                 })
                 .unwrap(),
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                #[cfg(target_os = "linux")]
+                mounts: Default::default(),
                 #[cfg(target_os = "linux")]
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
@@ -7044,19 +7057,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: vec![
-                SandboxCacheMount {
-                    source: read_only.clone(),
-                    target: PathBuf::from("/tmp/home/.cargo/registry"),
-                    writable: false,
-                },
-                SandboxCacheMount {
-                    source: read_write.clone(),
-                    target: PathBuf::from("/tmp/home/.cargo/git"),
-                    writable: true,
-                },
-            ],
-            shell_env: vec![("CARGO_HOME".to_owned(), "/tmp/home/.cargo".to_owned())],
+            mounts: cargo_mounts(read_only.clone(), read_write.clone()),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -7143,8 +7144,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             #[cfg(target_os = "linux")]
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
@@ -7237,8 +7237,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell,
             log: LogConfig::default(),
             serialize: false,
@@ -7343,8 +7342,7 @@ mod tests {
                     deny_write_roots: Vec::new(),
                     unrestricted_fs,
                 },
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                mounts: Vec::new(),
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
                 serialize: false,
@@ -7429,8 +7427,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell: HostShell {
                 mounts: vec![mount],
                 ..HostShell::default()
@@ -7496,8 +7493,7 @@ mod tests {
                     deny_write_roots: Vec::new(),
                     unrestricted_fs: false,
                 },
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                mounts: Vec::new(),
                 host_shell: HostShell {
                     mounts: vec![mount],
                     ..HostShell::default()
@@ -7620,8 +7616,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell,
             log: LogConfig::default(),
             serialize: false,
@@ -7679,8 +7674,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: true,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
             serialize: false,
@@ -7717,8 +7711,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: true,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell: crate::host_services::HostShell::default(),
             log: LogConfig::default(),
             serialize: false,
@@ -7778,8 +7771,7 @@ mod tests {
                 deny_write_roots: vec![source],
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell: HostShell {
                 mounts: vec![mount],
                 kvm: true,
@@ -7870,8 +7862,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell,
             log: LogConfig::default(),
             serialize: false,
@@ -7968,8 +7959,7 @@ mod tests {
                     deny_write_roots: Vec::new(),
                     unrestricted_fs: false,
                 },
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                mounts: Vec::new(),
                 host_shell,
                 log: LogConfig::default(),
                 serialize: false,
@@ -8060,8 +8050,7 @@ mod tests {
                 deny_write_roots: Vec::new(),
                 unrestricted_fs: false,
             },
-            cache_mounts: Vec::new(),
-            shell_env: Vec::new(),
+            mounts: Vec::new(),
             host_shell,
             log: LogConfig::default(),
             serialize: false,
@@ -8146,8 +8135,8 @@ mod tests {
                     unrestricted_fs: false,
                 })
                 .unwrap(),
-                cache_mounts: Vec::new(),
-                shell_env: Vec::new(),
+                #[cfg(target_os = "linux")]
+                mounts: Default::default(),
                 #[cfg(target_os = "linux")]
                 host_shell: crate::host_services::HostShell::default(),
                 log: LogConfig::default(),
