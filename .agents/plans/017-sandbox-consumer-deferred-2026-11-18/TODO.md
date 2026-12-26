@@ -2,7 +2,7 @@
 
 Base: `4f60bc3d4d2edb42c7d75f91d5dc6e8bae02d02a`
 
-Status: local Linux mount scope complete. See [design](README.md).
+Status: Linux mount scope complete and published. See [design](README.md).
 
 ## Committed
 
@@ -24,8 +24,7 @@ Status: local Linux mount scope complete. See [design](README.md).
 
 ## Uncommitted
 
-None for mounts. The AW pin is signed but local. Publish AW before dotlink
-only with separate approval. No deployment or native cross-host claim.
+None for mounts. No deployment or native cross-host claim.
 
 ## Tests and verification
 
@@ -46,6 +45,10 @@ only with separate approval. No deployment or native cross-host claim.
 - [x] `nix eval --offline --no-write-lock-file` on signed `a1c4fe8` evaluated
       the x86_64-linux module assertions and test derivation using a
       process-local Git mapping to AW. No build or service activation.
+- [x] Pushed AW `9e4d0610` then dotlink `696ec0d`; verified both GitHub
+      `main` refs with `git ls-remote`. Repeated the same targeted Nix
+      evaluation at `696ec0d` without Git overrides. AW fetched from
+      GitHub; both derivation paths matched the local evaluation.
 
 **Clean-source limitation:** the full isolated Bubblewrap run including
 the differential passed 715 unit and 44 integration tests, with two
