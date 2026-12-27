@@ -8,11 +8,31 @@ external, or optional maintenance work. [Planning rules](../README.md#todo-spec)
 - [x] **DL-061** The original handoff history reached GitHub `main`.
       The approved 2026-12-27 push and independent `ls-remote` check
       confirmed `bac8df5`. Both the checklist commit `6cafc63` and
-      `v0.9.0` (`6838a88`) are ancestors. Later commits remain local;
-      another push requires fresh approval.
+      `v0.9.0` (`6838a88`) are ancestors. A branch push does not cut a release.
 - [ ] **DL-062** Publish the single release tag and GitHub Release — build `release-all`, validate, attach each platform asset and checksum — since `v0.9.0`
 - [!] **DL-063** Refresh the live ChatGPT MCP App tool schema after deployment — external service — since `v0.9.0`
 - [!] **DL-064** Claude.ai remote OAuth interoperability smoke against a stable ngrok domain — external service — since `v0.9.0`
+
+### Release preparation
+
+- [x] [Unreleased notes](../../../CHANGELOG.md#unreleased) compare `main`
+      to the common ancestor of `main` and `v0.17.9`: `v0.14.3` (`84cd9b7`).
+      The manifest still says 0.14.3. That tag is taken; `release/0.17`
+      and `v0.17.9` point to `576d0a1`. Neither is the head of `main`.
+- [!] Choose the release line and a new version before tagging. Update
+      Cargo metadata and verify the resulting `VERSION` and binary together.
+      Resolve the [two clean-source Job failures](../017-main-shared-consumer-backport-2026-11-18/TODO.md#job-baseline-outside-the-mount-scope)
+      and run the full checks on that exact source. Working-tree passes
+      that include the separate Job changes are not a release gate.
+- [x] `e2c102d`: `nix flake check --offline --no-build` passed on x86_64
+      Linux. The module test reads a generated JSON fixture, so disabling
+      import from derivation failed even with the fixture present. Rechecked
+      with the cached fixture and all builders disabled.
+- [!] `nix build --offline --no-link --dry-run` for `release-all` at
+      `e2c102d` still required Rust 1.98.1 target standard library
+      archives for both Linux musl targets, both Windows targets and Apple
+      Silicon. No dist output was present. Build and verify all sidecars,
+      then test the actual assets on their target hosts.
 
 ## Hardening (in repository, optional)
 

@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+These notes follow `main` from its common base with the 0.17 release line,
+not a patch release of 0.17. Some changes also shipped on maintenance branches.
+
+### Added
+
+- Run a bounded graph of permitted tools with `batch`. Use `background: true` on a shell or Batch call to get a Job reference immediately. Inspect it with `jobs_get` or read retained output with `jobs_read`.
+- On Linux, expose a directory to sandboxed Bash with `--mount SOURCE:TARGET[:ro|rw]`, `DOTLINK_MOUNTS` or profile `mounts`. Targets are below `/tmp/home`. Mounts default to read-only and do not grant native MCP file access.
+
+### Changed
+
+- Profiles v9–v12 migrate in memory. The next save writes schema v13. Keep a copy before saving if you may need an older binary.
+- A negative `jobs_read` offset takes an immediate tail snapshot. Omit `wait_ms` or set it to zero. Returned offsets are absolute. Reading does not acknowledge output; offset-based `jobs_ack` cannot skip unread bytes.
+
+### Fixed
+
+- Retrying a hosted shell or Batch request can recover its original Job receipt without preparing the same operation again against changed files.
+- `grep` respects ignored parent directories and preserves absolute result paths for relative globs. Omitted `before` and `after` inherit `context`; explicit zero overrides it and `null` is rejected.
+
 ## [0.14.3] - 2026-10-31
 
 ### Changed
@@ -500,7 +518,8 @@ enumeration never worked, and tool output depended on the host separator.
 - Initial native Rust Secure MCP Tunnel client.
 - Embedded rmcp server with local filesystem and Bash tools.
 
-[Unreleased]: https://github.com/abird-ai/dotlink/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/abird-ai/dotlink/compare/v0.14.3...HEAD
+[0.14.3]: https://github.com/abird-ai/dotlink/tree/v0.14.3
 [0.14.0]: https://github.com/abird-ai/dotlink/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/abird-ai/dotlink/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/abird-ai/dotlink/compare/v0.12.0...v0.13.0

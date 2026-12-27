@@ -765,14 +765,14 @@ CI runs these checks before building release artifacts.
 Build the complete reproducible release bundle from an x86_64 Linux host:
 
 ~~~bash
-nix build .#release-all
-# or copy the bundle into ./dist:
-./scripts/build-release-artifacts.sh
+out=$(nix build .#release-all --no-link --no-write-lock-file --print-out-paths) &&
+  (cd "$out" && sha256sum --check ./*.sha256 &&
+    test "$(./dotlink-linux-x86_64 --version)" = "dotlink v$(cat VERSION)")
 ~~~
 
 The bundle contains static Linux x86_64/ARM64 binaries, Windows x86_64/ARM64, and macOS ARM64. The static Linux builds run across NixOS, Debian, and other compatible distributions. Individual Nix outputs are available as `dist-linux-*`, `dist-windows-*`, and `dist-macos-aarch64`.
 
-To publish a GitHub Release, push a tag matching the Cargo version, such as `v0.14.3`. CI rebuilds the Nix release graph and uploads each binary plus its `.sha256` sidecar as an individual release asset; the Actions ZIP bundle is not published as the release.
+Building from `main` does not publish a release. The [unreleased changes](CHANGELOG.md#unreleased) and maintenance branches have separate histories. Do not reuse an existing tag, even when it matches the version in `Cargo.toml`. For an approved release, the new tag must match `v` followed by the bundle's `VERSION`. A version tag triggers CI publication of each binary and its SHA-256 sidecar, not the Actions ZIP.
 
 Cross-build outputs, stable filenames, installer overrides, and platform release details: `.agents/docs/release-install.md`.
 
