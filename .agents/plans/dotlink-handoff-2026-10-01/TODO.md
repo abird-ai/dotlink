@@ -29,7 +29,16 @@ external, or optional maintenance work. [Planning rules](../README.md#todo-spec)
 
 ## Structural (optional, maintenance only)
 
-- [ ] **DL-068** Split `oauth.rs`, `mcp.rs`, and `setup.rs` by responsibility — one module at a time, no behavior change, tests green after each move — since `v0.9.0`
+- [x] **DL-068** Separate JSONC syntax, OAuth HTML responses and the MCP
+      catalog. No change to profile migration, consent, prepared interpreter
+      selection, tool order or replay policy.
+      Linux, locked/offline: 57 setup tests after `setup/jsonc.rs`, 83 OAuth
+      tests after `oauth/pages.rs`, then 139 MCP, differential and hosted
+      transport tests after `mcp/catalog.rs`. All 761 working-tree tests
+      passed normally and with Bubblewrap, including the reviewed fixture.
+      Strict Clippy, formatting, Alejandra, Markdown, setup cancellation
+      and a disposable v12 profile migration, mutation and deletion passed.
+      [Separate Job baseline](../017-main-shared-consumer-backport-2026-11-18/TODO.md#job-baseline-outside-the-mount-scope).
 
 ## Known limitations (tracked, not open gates)
 
