@@ -46,17 +46,17 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 # Exact reviewed shared-runtime revision. Dotlink must remain standalone: no sibling path dependency.
-aw-tools = { git = "https://github.com/abird-ai/aw", rev = "f711e95c44d18e9622045b74b22493abb16bd377", default-features = false, features = ["conformance", "durable", "sandbox"] }
-aw-platform = { git = "https://github.com/abird-ai/aw", rev = "f711e95c44d18e9622045b74b22493abb16bd377", default-features = false }
-aw-process = { git = "https://github.com/abird-ai/aw", rev = "f711e95c44d18e9622045b74b22493abb16bd377" }
-aw-mcp-protocol = { git = "https://github.com/abird-ai/aw", rev = "f711e95c44d18e9622045b74b22493abb16bd377", default-features = false }
+aw-tools = { git = "https://github.com/abird-ai/aw", rev = "20f42f2d8e3a2e64af306f84400eb101aa6fc9da", default-features = false, features = ["conformance", "durable", "sandbox"] }
+aw-platform = { git = "https://github.com/abird-ai/aw", rev = "20f42f2d8e3a2e64af306f84400eb101aa6fc9da", default-features = false }
+aw-process = { git = "https://github.com/abird-ai/aw", rev = "20f42f2d8e3a2e64af306f84400eb101aa6fc9da" }
+aw-mcp-protocol = { git = "https://github.com/abird-ai/aw", rev = "20f42f2d8e3a2e64af306f84400eb101aa6fc9da", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-aw-tools-fs-unix = { git = "https://github.com/abird-ai/aw", rev = "f711e95c44d18e9622045b74b22493abb16bd377" }
+aw-tools-fs-unix = { git = "https://github.com/abird-ai/aw", rev = "20f42f2d8e3a2e64af306f84400eb101aa6fc9da" }
 
 [target.'cfg(windows)'.dependencies]
-aw-tools-fs-win = { git = "https://github.com/abird-ai/aw", rev = "f711e95c44d18e9622045b74b22493abb16bd377" }
+aw-tools-fs-win = { git = "https://github.com/abird-ai/aw", rev = "20f42f2d8e3a2e64af306f84400eb101aa6fc9da" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [dev-dependencies]

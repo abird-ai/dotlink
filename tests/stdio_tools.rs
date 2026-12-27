@@ -1038,11 +1038,52 @@ fn stdio_grep_context_and_graph_parity_use_the_shared_contract() {
     assert_ne!(zero["result"]["isError"], true, "{zero}");
     assert_eq!(text_of(&zero), "sub/two.txt:2:hit nested\n");
 
+    for (id, side, expected) in [
+        (
+            17,
+            "before",
+            "sub/two.txt:2:hit nested\nsub/two.txt-3-post\n",
+        ),
+        (18, "after", "sub/two.txt-1-pre\nsub/two.txt:2:hit nested\n"),
+    ] {
+        let mut args = json!({"pattern":"hit","path":"sub/two.txt","context":1,"gitignore":false});
+        args[side] = json!(0);
+        let page = probe.request(&call_request(id, "grep", args));
+        assert_ne!(page["result"]["isError"], true, "{page}");
+        assert_eq!(text_of(&page), expected);
+    }
+
+    std::fs::write(root.join(".gitignore"), "sub/\n").unwrap();
+    std::fs::write(root.join("sub/.gitignore"), "!two.txt\n").unwrap();
+    // An excluded parent wins over a nested exception for a named file.
+    // Starting at the directory itself creates a new walk.
+    for (id, path, expected) in [(19, "sub/two.txt", ""), (20, "sub", "sub/two.txt\n")] {
+        let page = probe.request(&call_request(
+            id,
+            "grep",
+            json!({"pattern":"hit","path":path,"gitignore":true,"mode":"files"}),
+        ));
+        assert_ne!(page["result"]["isError"], true, "{page}");
+        assert_eq!(text_of(&page), expected);
+    }
+    #[cfg(unix)]
+    {
+        let page = probe.request(&call_request(
+            21,
+            "grep",
+            json!({"pattern":"hit","path":root.join("sub"),"glob":"*.txt","mode":"files"}),
+        ));
+        assert_ne!(page["result"]["isError"], true, "{page}");
+        assert_eq!(text_of(&page), format!("{}/sub/two.txt\n", root.display()));
+    }
+
     for (id, arguments) in [
         (5, json!({"pattern":"hit","path":"one.txt","context":129})),
         (6, json!({"pattern":"hit","path":"one.txt","before":129})),
         (7, json!({"pattern":"hit","path":"one.txt","after":129})),
         (8, json!({"pattern":"hit","path":"one.txt","beforee":1})),
+        (15, json!({"pattern":"hit","path":"one.txt","before":null})),
+        (16, json!({"pattern":"hit","path":"one.txt","after":null})),
     ] {
         let invalid = probe.request(&call_request(id, "grep", arguments));
         assert_eq!(invalid["result"]["isError"], true, "{invalid}");

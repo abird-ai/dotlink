@@ -123,12 +123,12 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "aw-control"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 
 [[package]]
 name = "aw-mcp-protocol"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "aw-tools",
  "rmcp",
@@ -139,7 +139,7 @@ dependencies = [
 [[package]]
 name = "aw-platform"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "aw-platform-unix",
  "aw-platform-win",
@@ -148,7 +148,7 @@ dependencies = [
 [[package]]
 name = "aw-platform-unix"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "aw-tools-fs-unix",
  "libc",
@@ -158,7 +158,7 @@ dependencies = [
 [[package]]
 name = "aw-platform-win"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "aw-tools-fs-win",
  "sha2",
@@ -168,7 +168,7 @@ dependencies = [
 [[package]]
 name = "aw-process"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "aw-platform",
  "aw-tools",
@@ -179,7 +179,7 @@ dependencies = [
 [[package]]
 name = "aw-tools"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "anyhow",
  "aw-control",
@@ -199,7 +199,7 @@ dependencies = [
 [[package]]
 name = "aw-tools-fs-unix"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "aw-tools",
  "getrandom 0.3.4",
@@ -211,7 +211,7 @@ dependencies = [
 [[package]]
 name = "aw-tools-fs-win"
 version = "0.15.0"
-source = "git+https://github.com/abird-ai/aw?rev=f711e95c44d18e9622045b74b22493abb16bd377#f711e95c44d18e9622045b74b22493abb16bd377"
+source = "git+https://github.com/abird-ai/aw?rev=20f42f2d8e3a2e64af306f84400eb101aa6fc9da#20f42f2d8e3a2e64af306f84400eb101aa6fc9da"
 dependencies = [
  "aw-tools",
  "getrandom 0.3.4",

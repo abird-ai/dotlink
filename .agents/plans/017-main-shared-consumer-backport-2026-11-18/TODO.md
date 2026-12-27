@@ -408,15 +408,33 @@ a reproduced regression.
       strict all-target Clippy, Alejandra and Markdown passed. Loopback only;
       no live tunnel, process-restart or non-Linux evidence.
 
+### Published AW filesystem update — 2026-12-27
+
+- [x] Move six manifest and nine locked sources to published AW
+      `20f42f2d8e3a2e64af306f84400eb101aa6fc9da`. Linux stdio grep:
+      an omitted side inherits context, zero overrides, null is invalid.
+      An excluded ancestor wins for an exact file; a named directory
+      starts its own walk. Relative globs preserve the absolute root.
+- [x] With the five unrelated Rust edits masked, 20 shared consumer,
+      policy and Bubblewrap tests plus the stdio grep journey passed.
+      Both differential checks used the linked implementation; the external
+      fixture came from the matching AW Tools and Control sources.
+- [x] Linux working tree, locked/offline after fetch, all features with
+      the reviewed differential enabled: 717 unit and 44 integration tests
+      passed both normally and with `DOTLINK_TEST_BWRAP=1`.
+
 ### Job baseline outside the mount scope
 
-- [ ] Reconcile the existing Job changes separately. With unrelated edits
-      excluded, `unproven_cancel_or_timeout_preserves_reason_as_fail_incomplete`
-      expects failure instead of unknown, and
-      `finite_get_node_settles_before_unrelated_graph_sibling` sees an early
-      root settlement. Both reproduce on `c054bcc` (AW `20a63a4d`) and
-      `a1c4fe8` (AW `f711e95c`). The working tree passes with the pre-existing
-      Job changes. See the [consumer checks](../017-sandbox-consumer-deferred-2026-11-18/TODO.md).
+- [x] Reproduced both failures on `bac8df5` with AW `f711e95c` and again
+      with the filesystem update. Same failures as the earlier
+      [consumer checks](../017-sandbox-consumer-deferred-2026-11-18/TODO.md).
+      An unproven stop request is not a terminal cause: shared
+      `ProcessTerminal::status()` reports Unknown and incomplete, not Fail.
+      The first Graph shell seals writer registration for the entire Job,
+      so a sibling cannot reserve its drains and the root settles early.
+- [!] The existing local Job patch corrects the expectation and leaves
+      sealing to the Job finisher and shutdown. Its landing remains with
+      its owner, separate from this pin. Working-tree results include it.
 
 ### Trusted launcher verification — 2026-12-27
 
