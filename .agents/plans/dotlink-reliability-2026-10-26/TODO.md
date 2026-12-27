@@ -60,5 +60,11 @@ None.
 - [x] `markdownlint-cli2` via Nix dev shell
 - [x] Manual isolated CLI smoke — profile edits preserve inactive key generation, local startup works
 - [!] Windows/macOS native tests — require native CI runners, not available through this Linux connector
-- [!] Windows cross-build — Nix dependencies/toolchains not ready locally; prior attempts timed out
+- [!] Windows cross-build — prior attempts timed out. At `1f2c9b9`,
+      `nix eval --offline --no-write-lock-file` resolved both dependency,
+      package and distribution derivations from the committed source.
+      `nix build --offline --no-link --dry-run` for `dist-windows-x86_64`
+      and `dist-windows-aarch64` still required the Rust 1.98.1 target
+      standard library archives (GNU and GNU/LLVM respectively). Neither
+      distribution was present. No build or Windows execution.
 - [x] Linux Bubblewrap runtime smoke — `31c4959`, [trusted launcher checks](../017-main-shared-consumer-backport-2026-11-18/TODO.md#trusted-launcher-verification--2026-12-27). Native gates remain separate.
