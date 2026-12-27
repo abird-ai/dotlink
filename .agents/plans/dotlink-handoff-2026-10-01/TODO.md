@@ -5,7 +5,11 @@ external, or optional maintenance work. [Planning rules](../README.md#todo-spec)
 
 ## Operational (owner or external action required)
 
-- [ ] **DL-061** Push the rewritten history to `origin/main` — requires explicit owner go-ahead — since `v0.9.0`
+- [x] **DL-061** The original handoff history reached GitHub `main`.
+      The approved 2026-12-27 push and independent `ls-remote` check
+      confirmed `bac8df5`. Both the checklist commit `6cafc63` and
+      `v0.9.0` (`6838a88`) are ancestors. Later commits remain local;
+      another push requires fresh approval.
 - [ ] **DL-062** Publish the single release tag and GitHub Release — build `release-all`, validate, attach each platform asset and checksum — since `v0.9.0`
 - [!] **DL-063** Refresh the live ChatGPT MCP App tool schema after deployment — external service — since `v0.9.0`
 - [!] **DL-064** Claude.ai remote OAuth interoperability smoke against a stable ngrok domain — external service — since `v0.9.0`
@@ -29,15 +33,20 @@ external, or optional maintenance work. [Planning rules](../README.md#todo-spec)
 
 ## Structural (optional, maintenance only)
 
-- [x] **DL-068** Separate JSONC syntax, OAuth HTML responses and the MCP
-      catalog. No change to profile migration, consent, prepared interpreter
-      selection, tool order or replay policy.
+- [x] **DL-068** Separate JSONC syntax (`0887f6a`), OAuth HTML responses
+      (`c8e138c`) and the MCP catalog (`e067370`). No change to profile
+      migration, consent, prepared interpreter selection, tool order or
+      replay policy.
       Linux, locked/offline: 57 setup tests after `setup/jsonc.rs`, 83 OAuth
       tests after `oauth/pages.rs`, then 139 MCP, differential and hosted
       transport tests after `mcp/catalog.rs`. All 761 working-tree tests
       passed normally and with Bubblewrap, including the reviewed fixture.
       Strict Clippy, formatting, Alejandra, Markdown, setup cancellation
       and a disposable v12 profile migration, mutation and deletion passed.
+      At `e067370`, `nix eval` resolved the Linux module and test
+      derivations. The test source matched all three extracted modules
+      and both Cargo files, excluding the five local Job edits. Evaluation
+      only, not a Nix build or clean-source test pass.
       [Separate Job baseline](../017-main-shared-consumer-backport-2026-11-18/TODO.md#job-baseline-outside-the-mount-scope).
 
 ## Known limitations (tracked, not open gates)
