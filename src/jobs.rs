@@ -35,16 +35,19 @@ use aw_tools::filesystem::{
         NodeState as SharedNodeState, StopReason as SharedStopReason,
     },
     job_manager::{
-        JobManager as SharedJobManager, Limits as SharedJobLimits, NodePlan as SharedNodePlan,
-        NodePolicy as SharedNodePolicy, OutputAck as SharedOutputAck,
-        OutputOwner as SharedOutputOwner, OutputPosition, OutputStream as SharedOutputStream,
-        OutputWriter as SharedOutputWriter, RuntimeAdmission as SharedRuntimeAdmission,
-        SemanticBudget as SharedSemanticBudget, ShellOutputFiles as SharedShellOutputFiles,
-        Snapshot as SharedSnapshot, StartRequest as SharedStartRequest, plan_graph,
+        Error as OutputError, FiniteJobKind, JobManager as SharedJobManager, JobReadEncoding,
+        Limits as SharedJobLimits, NodePlan as SharedNodePlan, NodePolicy as SharedNodePolicy,
+        OutputAck as SharedOutputAck, OutputChunk, OutputFacts, OutputOwner as SharedOutputOwner,
+        OutputPage, OutputPosition, OutputSource, OutputStream as SharedOutputStream,
+        OutputWriter as SharedOutputWriter, ReadTarget, RuntimeAdmission as SharedRuntimeAdmission,
+        SemanticBudget as SharedSemanticBudget, ShellNodeDefault,
+        ShellOutputFiles as SharedShellOutputFiles, Snapshot as SharedSnapshot,
+        StartRequest as SharedStartRequest, plan_graph,
     },
     runner::{
-        Occupancy as SharedProcessOccupancy, ProcessExit as SharedProcessExit,
+        Drain, Occupancy as SharedProcessOccupancy, ProcessExit as SharedProcessExit,
         ProcessOutputMeta as SharedProcessOutputMeta, ProcessTerminal as SharedProcessTerminal,
+        SinkState, StreamCapture,
     },
     status::Primary as SharedPrimary,
 };
@@ -106,7 +109,6 @@ const SHARED_MAX_RETAINED_JOBS: usize = MAX_RETAINED_JOBS + MAX_REQUEST_REPLAYS;
 /// retries share this bound; the spool quota independently bounds their bytes.
 const MAX_REQUEST_REPLAYS: usize = 4_096;
 const JOB_POLL_INTERVAL_MS: u64 = 1_000;
-const JOB_OUTPUT_RESPONSE_RESERVE: usize = 2 * 1024;
 const SESSION_PREFIX: &str = "session-";
 const SESSION_LOCK_FILE: &str = ".session.lock";
 // A failed shutdown must not be treated as a safe-to-reap crash orphan.
@@ -211,6 +213,22 @@ pub(crate) struct JobCompletion {
     pub(crate) process_not_started: bool,
 }
 
+impl StreamSummary {
+    /// Fallback for legacy summaries without a supervised pipe receipt.
+    pub(crate) fn capture(self, complete: bool) -> StreamCapture {
+        StreamCapture {
+            observed_bytes: self.total_bytes,
+            truncated: self.truncated,
+            drain: if complete { Drain::Eof } else { Drain::Unknown },
+            sink: if complete {
+                SinkState::Finished
+            } else {
+                SinkState::Unknown
+            },
+        }
+    }
+}
+
 impl JobCompletion {
     fn base(
         status: JobStatus,
@@ -235,9 +253,6 @@ impl JobCompletion {
         }
     }
 
-    /// Compatibility constructor for tests and legacy non-process callers that
-    /// only have an exit code. Real process execution uses completed_with_exit
-    /// so Unix signal identity is never collapsed into None.
     #[cfg(test)]
     pub(crate) fn completed(
         exit_code: Option<i32>,
@@ -253,6 +268,17 @@ impl JobCompletion {
         Self::completed_with_exit(exit, success, stdout, stderr)
     }
 
+    pub(crate) fn completed_process(
+        terminal: SharedProcessTerminal,
+        stdout: StreamSummary,
+        stderr: StreamSummary,
+    ) -> Self {
+        let success = terminal.shell_status().primary == SharedPrimary::Ok;
+        Self::base(JobStatus::Completed, success, None, stdout, stderr)
+            .with_process_terminal(terminal)
+    }
+
+    #[cfg(test)]
     pub(crate) fn completed_with_exit(
         process_exit: SharedProcessExit,
         success: bool,
@@ -264,13 +290,10 @@ impl JobCompletion {
             exit: process_exit,
             stop: None,
             occupancy: SharedProcessOccupancy::Unknown,
+            cleanup: None,
             output: SharedProcessOutputMeta {
-                stdout_bytes: completion.stdout.total_bytes,
-                stderr_bytes: completion.stderr.total_bytes,
-                stdout_truncated: completion.stdout.truncated,
-                stderr_truncated: completion.stderr.truncated,
-                stdout_complete: true,
-                stderr_complete: true,
+                stdout: completion.stdout.capture(true),
+                stderr: completion.stderr.capture(true),
             },
         });
         completion
@@ -376,16 +399,27 @@ impl JobCompletion {
             exit: process_exit,
             stop: stop_record,
             occupancy: SharedProcessOccupancy::Unknown,
+            cleanup: None,
             output: SharedProcessOutputMeta {
-                stdout_bytes: self.stdout.total_bytes,
-                stderr_bytes: self.stderr.total_bytes,
-                stdout_truncated: self.stdout.truncated,
-                stderr_truncated: self.stderr.truncated,
-                stdout_complete: self.output_complete,
-                stderr_complete: self.output_complete,
+                stdout: self.stdout.capture(self.output_complete),
+                stderr: self.stderr.capture(self.output_complete),
             },
         });
         self
+    }
+
+    fn exact_total(&self, stream: JobStream) -> Option<u64> {
+        if let Some(terminal) = self.process_terminal {
+            return match stream {
+                JobStream::Stdout => terminal.output.stdout,
+                JobStream::Stderr => terminal.output.stderr,
+            }
+            .exact_total();
+        }
+        self.output_complete.then_some(match stream {
+            JobStream::Stdout => self.stdout.total_bytes,
+            JobStream::Stderr => self.stderr.total_bytes,
+        })
     }
 
     pub(crate) fn with_process_terminal(mut self, terminal: SharedProcessTerminal) -> Self {
@@ -717,7 +751,7 @@ struct JobEntry {
     process_inputs: HashMap<usize, mpsc::Sender<ProcessInputRequest>>,
     /// Legacy/test-only delivery fence for Jobs without a shared output owner.
     /// Shared Jobs keep exact delivery proof in aw-tools.
-    delivered_through: HashMap<(usize, JobOutputStream), u64>,
+    delivered_through: HashMap<JobStream, u64>,
     /// RAII owner of the canonical shared lifecycle projection.
     shared_job: Option<SharedJobLease>,
     /// A local caller disappeared before shared admission was installed.
@@ -1458,6 +1492,17 @@ impl JobHandle {
                 },
             )
             .map_err(|error| anyhow!("shared Graph admission failed: {error:?}"))?;
+        if let Err(error) = inner.shared_jobs.set_finite_kind(
+            &self.id,
+            if authoritative {
+                FiniteJobKind::Graph
+            } else {
+                FiniteJobKind::Process
+            },
+        ) {
+            let _ = inner.shared_jobs.discard_unstarted(&self.id);
+            bail!("cannot bind finite Job kind: {error:?}");
+        }
         let mut state = inner.state.lock().expect("job manager lock");
         let (publish_when_shared, exposure_sequence_missing) = {
             let Some(entry) = state.jobs.get(&self.id) else {
@@ -1556,6 +1601,13 @@ impl JobHandle {
                 },
             )
             .map_err(|error| anyhow!("shared Graph restart admission failed: {error:?}"))?;
+        if let Err(error) = inner
+            .shared_jobs
+            .set_finite_kind(&self.id, FiniteJobKind::Graph)
+        {
+            let _ = inner.shared_jobs.discard_unstarted(&self.id);
+            bail!("cannot bind finite Job kind: {error:?}");
+        }
         let mut state = inner.state.lock().expect("job manager lock");
         let Some(entry) = state.jobs.get_mut(&self.id) else {
             drop(state);
@@ -1998,6 +2050,7 @@ impl JobHandle {
         self.drain_writers.begin::<2>()
     }
 
+    #[cfg(test)]
     pub(crate) fn seal_spool_writers(&self) {
         self.drain_writers.seal();
     }
@@ -2008,7 +2061,7 @@ impl JobHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum JobStream {
     Stdout,
     Stderr,
@@ -2023,71 +2076,40 @@ impl JobStream {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum JobOutputStream {
-    Result,
-    Stdout,
-    Stderr,
-}
+pub(crate) use aw_tools::filesystem::job_manager::OutputStream as JobOutputStream;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutputPageRequest {
     pub node: Option<usize>,
     pub stream: Option<JobOutputStream>,
-    pub offset: i64,
+    pub position: OutputPosition,
     pub requested_bytes: RawPageBytes,
     pub response_ceiling: SerializedResultBytes,
-    pub base64: bool,
+    pub encoding: JobReadEncoding,
 }
 
-// Legacy files and synthesized Graph results are already frozen snapshots.
-// Shared spools resolve Tail while holding the output lock instead.
-fn snapshot_offset(offset: i64, retained: u64, page: RawPageBytes) -> u64 {
-    if offset < 0 {
-        retained.saturating_sub(offset.unsigned_abs().min(page.get() as u64))
-    } else {
-        offset as u64
+impl OutputPageRequest {
+    // Only for immutable snapshots. Shared spools resolve Tail under the output lock.
+    fn snapshot_offset(self, retained: u64) -> u64 {
+        match self.position {
+            OutputPosition::Tail(bytes) => {
+                retained.saturating_sub(bytes.min(self.requested_bytes.get() as u64))
+            }
+            OutputPosition::Absolute(offset) => offset,
+        }
     }
 }
 
-pub(crate) fn validate_read_wait(offset: i64, wait_ms: u64) -> JobResult<()> {
-    if offset < 0 && wait_ms != 0 {
-        return Err(JobError::Unknown(
-            "negative-offset jobs_read is an immediate tail snapshot".into(),
-        ));
-    }
-    if wait_ms > DOTLINK_JOB_PROFILE.read_wait_max_ms {
-        return Err(JobError::Unknown(format!(
-            "jobs_read wait_ms exceeds {}",
-            DOTLINK_JOB_PROFILE.read_wait_max_ms
-        )));
-    }
-    Ok(())
+enum OutputTarget<'a> {
+    Shared(ReadTarget<'a>),
+    Legacy(JobStream),
 }
 
-impl JobOutputStream {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Result => "result",
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
-    }
-
-    fn shared(self) -> SharedOutputStream {
-        match self {
-            Self::Result => SharedOutputStream::Result,
-            Self::Stdout => SharedOutputStream::Stdout,
-            Self::Stderr => SharedOutputStream::Stderr,
-        }
-    }
-
-    fn legacy(self) -> Option<JobStream> {
-        match self {
-            Self::Result => None,
-            Self::Stdout => Some(JobStream::Stdout),
-            Self::Stderr => Some(JobStream::Stderr),
-        }
+fn stream_label(stream: JobOutputStream) -> &'static str {
+    match stream {
+        JobOutputStream::Result => "result",
+        JobOutputStream::Stdout => "stdout",
+        JobOutputStream::Stderr => "stderr",
     }
 }
 
@@ -2198,7 +2220,7 @@ struct JobOutputPage<'a> {
     truncated: bool,
     released: bool,
     encoding: &'static str,
-    data: String,
+    data: &'a str,
 }
 
 struct PendingJobFiles {
@@ -4666,6 +4688,7 @@ impl JobManager {
         RequestRetirement::Retired
     }
 
+    #[cfg(test)]
     pub(crate) fn output_page(
         &self,
         id: &str,
@@ -4676,18 +4699,47 @@ impl JobManager {
         base64: bool,
     ) -> JobResult<String> {
         sweep_expired(&self.inner);
-        enum Source {
-            Shared {
-                manager: Arc<SharedJobManager>,
-                terminal: bool,
-                _lease: JobReadLease,
+        let request = OutputPageRequest {
+            node: None,
+            stream: Some(shared_output_stream(stream)),
+            position: if offset < 0 {
+                OutputPosition::Tail(offset.unsigned_abs())
+            } else {
+                OutputPosition::Absolute(offset as u64)
             },
-            Legacy {
-                snapshot: OutputSnapshot,
-                _lease: JobReadLease,
+            requested_bytes,
+            response_ceiling,
+            encoding: if base64 {
+                JobReadEncoding::Base64
+            } else {
+                JobReadEncoding::Text
             },
-        }
-        let (source, offset) = {
+        };
+        let page = self.snapshot_page(id, stream, request)?;
+        Ok(page.result.content[0].as_text().unwrap().text.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn output_node_page(
+        &self,
+        id: &str,
+        request: OutputPageRequest,
+    ) -> JobResult<String> {
+        let page = self
+            .output_node_page_wait(id, request, 0)
+            .now_or_never()
+            .expect("zero-wait read never suspends")?;
+        Ok(page.content[0].as_text().unwrap().text.clone())
+    }
+
+    /// Compatibility snapshot. A peek never credits the shared Job owner.
+    fn snapshot_page(
+        &self,
+        id: &str,
+        stream: JobStream,
+        request: OutputPageRequest,
+    ) -> JobResult<ProjectedPage> {
+        let (mut page, path, released, _lease) = {
             let mut state = self.inner.state.lock().expect("job manager lock");
             let entry = state
                 .available_mut(id)
@@ -4696,137 +4748,84 @@ impl JobManager {
                 JobStream::Stdout => completion.stdout,
                 JobStream::Stderr => completion.stderr,
             });
-            let owner_projection = job_owner_projection(entry, stream)?;
-            let mirrored_stored = if entry.shared_job.is_some() {
-                owner_projection.retained
+            let owner = job_owner_projection(entry, stream)?;
+            let retained = if entry.shared_job.is_none() && summary.is_none() {
+                stored_len(stream_path(entry, stream), None)
             } else {
-                summary.map_or_else(
-                    || stored_len(stream_path(entry, stream), None),
-                    |_| owner_projection.retained,
-                )
+                owner.retained
             };
-            let offset = snapshot_offset(offset, mirrored_stored, requested_bytes);
-            if offset > mirrored_stored {
-                return Err(JobError::Internal(anyhow!(
-                    "job {id} {} offset {offset} is beyond stored output ({mirrored_stored} bytes)",
+            let offset = request.snapshot_offset(retained);
+            if offset > retained {
+                return Err(JobError::Unknown(format!(
+                    "job {id} {} offset {offset} is beyond stored output ({retained} bytes)",
                     stream.label()
                 )));
             }
-            if owner_projection.released {
-                if offset == mirrored_stored {
-                    return OutputPageRender {
-                        id,
-                        node: None,
-                        stream: stream.label(),
-                        offset,
-                        stored_bytes: mirrored_stored,
-                        total_bytes: summary.map(|value| value.total_bytes),
-                        truncated: summary.is_some_and(|value| value.truncated),
-                        released: true,
-                        base64,
-                    }
-                    .render(offset, true, &[])
-                    .map_err(JobError::Internal);
-                }
-                return Err(JobError::Internal(anyhow!(
+            if owner.released && offset != retained {
+                return Err(JobError::Unknown(format!(
                     "job {id} output was already acknowledged and released"
                 )));
             }
+            let path = entry
+                .shared_job
+                .is_none()
+                .then(|| stream_path(entry, stream).to_path_buf());
+            let page = OutputPage {
+                offset,
+                bytes: Vec::new(),
+                next_offset: None,
+                writer_finished: owner.released || entry.status().terminal(),
+                truncated: summary.is_some_and(|s| s.truncated),
+                observed_bytes: summary.map_or(retained, |s| s.total_bytes),
+                retained_bytes: retained,
+                source: if summary.is_some() {
+                    OutputSource::Materialized
+                } else {
+                    OutputSource::Pending
+                },
+            };
             entry.readers += 1;
             let lease = JobReadLease {
                 inner: Arc::downgrade(&self.inner),
                 id: id.to_owned(),
             };
-            let source = if let Some(shared) = entry.shared_job.as_ref() {
-                Source::Shared {
-                    manager: shared.manager.clone(),
-                    terminal: entry.status().terminal(),
-                    _lease: lease,
+            (page, path, owner.released, lease)
+        };
+        if !released {
+            let limit = request.requested_bytes.get();
+            if let Some(path) = path {
+                let mut file = File::open(path)
+                    .with_context(|| format!("cannot open job {} output", stream.label()))?;
+                file.seek(SeekFrom::Start(page.offset))
+                    .context("cannot seek job output")?;
+                let available = page.retained_bytes - page.offset;
+                page.bytes.resize(available.min(limit as u64) as usize, 0);
+                file.read_exact(&mut page.bytes)
+                    .context("cannot read job output")?;
+                if request.encoding == JobReadEncoding::Text
+                    && let Err(error) = std::str::from_utf8(&page.bytes)
+                    && error.error_len().is_none()
+                    && error.valid_up_to() > 0
+                {
+                    page.bytes.truncate(error.valid_up_to());
                 }
             } else {
-                Source::Legacy {
-                    snapshot: OutputSnapshot {
-                        path: stream_path(entry, stream).to_path_buf(),
-                        terminal: entry.status().terminal(),
-                        stored: mirrored_stored,
-                        total: summary.map(|value| value.total_bytes),
-                        truncated: summary.is_some_and(|value| value.truncated),
-                        released: false,
-                    },
-                    _lease: lease,
-                }
-            };
-            (source, offset)
-        };
-
-        let read_cap = requested_bytes.get();
-        let (bytes, snapshot) = match source {
-            Source::Shared {
-                manager,
-                terminal,
-                _lease,
-            } => {
-                let page = manager
-                    .output_page(id, 1, shared_output_stream(stream), offset, read_cap)
-                    .map_err(|error| {
-                        JobError::Internal(anyhow!(
-                            "shared job {id} {} page failed: {error:?}",
-                            stream.label()
-                        ))
-                    })?;
-                (
-                    page.bytes,
-                    OutputSnapshot {
-                        path: PathBuf::new(),
-                        terminal,
-                        stored: page.retained_bytes,
-                        total: Some(page.total_bytes),
-                        truncated: page.truncated,
-                        released: false,
-                    },
-                )
+                page = self
+                    .inner
+                    .shared_jobs
+                    .output_page(id, 1, shared_output_stream(stream), page.offset, limit)
+                    .map_err(|e| anyhow!("shared job output unavailable: {e:?}"))?;
             }
-            Source::Legacy { snapshot, _lease } => {
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .open(&snapshot.path)
-                    .with_context(|| format!("cannot open job {} output", stream.label()))
-                    .map_err(JobError::Internal)?;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|error| JobError::Internal(error.into()))?;
-                let available = snapshot.stored.saturating_sub(offset);
-                let to_read = usize::try_from(available.min(read_cap as u64)).unwrap_or(read_cap);
-                let mut bytes = vec![0_u8; to_read];
-                file.read_exact(&mut bytes)
-                    .map_err(|error| JobError::Internal(error.into()))?;
-                (bytes, snapshot)
-            }
-        };
-        fit_output_page(
-            id,
-            stream,
-            offset,
-            &bytes,
-            &snapshot,
-            response_ceiling,
-            base64,
-        )
-        .map_err(JobError::Internal)
+        }
+        PageProjection::new(id, None, stream.label(), request)?.snapshot(page, released)
     }
 
-    /// Explicit, idempotent acknowledgement. Reads stay pure/replayable; only
-    /// this control-plane operation advances deletion watermarks.
-    pub(crate) fn acknowledge_output(
-        &self,
-        id: &str,
+    fn acknowledge_legacy(
+        entry: &mut JobEntry,
         stream: JobStream,
         offset: u64,
-    ) -> JobResult<String> {
-        sweep_expired(&self.inner);
-        let mut state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available_mut(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+    ) -> JobResult<SharedOutputAck> {
+        let id = &entry.id;
         let stored = entry.completion.as_ref().map_or_else(
             || stored_len(stream_path(entry, stream), None),
             |completion| match stream {
@@ -4840,6 +4839,40 @@ impl JobManager {
                 stream.label()
             )));
         }
+        let consumed = match stream {
+            JobStream::Stdout => &mut entry.stdout_consumed,
+            JobStream::Stderr => &mut entry.stderr_consumed,
+        };
+        let changed = offset > *consumed;
+        *consumed = (*consumed).max(offset);
+        let unacked_bytes = stored.saturating_sub(*consumed);
+        entry.output_cleanup_requested = true;
+        maybe_release_output(entry);
+        Ok(SharedOutputAck {
+            changed,
+            released: match stream {
+                JobStream::Stdout => entry.stdout_released,
+                JobStream::Stderr => entry.stderr_released,
+            },
+            outstanding: aw_tools::filesystem::job_manager::OutputObligation {
+                unacked_bytes,
+                pending_streams: usize::from(unacked_bytes > 0),
+            },
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acknowledge_output(
+        &self,
+        id: &str,
+        stream: JobStream,
+        offset: u64,
+    ) -> JobResult<String> {
+        sweep_expired(&self.inner);
+        let mut state = self.inner.state.lock().expect("job manager lock");
+        let entry = state
+            .available_mut(id)
+            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
         if let Some(shared) = entry.shared_job.as_ref() {
             let owner = shared.manager.job_output_owner(id).map_err(|error| {
                 JobError::Internal(anyhow!(
@@ -4860,214 +4893,130 @@ impl JobManager {
                     )));
                 }
             }
+            entry.output_cleanup_requested = true;
+            maybe_release_output(entry);
         } else {
-            match stream {
-                JobStream::Stdout => entry.stdout_consumed = entry.stdout_consumed.max(offset),
-                JobStream::Stderr => entry.stderr_consumed = entry.stderr_consumed.max(offset),
-            }
+            Self::acknowledge_legacy(entry, stream, offset)?;
         }
-        entry.output_cleanup_requested = true;
-        maybe_release_output(entry);
         Ok(render_status_locked(&self.inner, entry))
     }
 
-    fn resolve_output_target(
-        &self,
-        id: &str,
+    fn resolve_output_target<'a>(
+        &'a self,
+        id: &'a str,
         node: Option<usize>,
         stream: Option<JobOutputStream>,
-    ) -> JobResult<(Option<Arc<SharedJobManager>>, usize, JobOutputStream)> {
-        let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        let Some(shared) = entry.shared_job.as_ref() else {
-            let coordinate = node.unwrap_or(1);
-            if coordinate != 1 {
-                return Err(JobError::Unknown(format!(
-                    "legacy shell job {id} has only node 1"
-                )));
-            }
-            let selected = stream.unwrap_or(JobOutputStream::Stdout);
-            if selected.legacy().is_none() {
-                return Err(JobError::Unknown(format!(
-                    "legacy shell job {id} has no retained result stream"
-                )));
-            }
-            return Ok((None, 1, selected));
-        };
-        let graph = shared.manager.graph(id).map_err(|error| {
-            JobError::Internal(anyhow!(
-                "cannot inspect shared Job Graph for {id}: {error:?}"
-            ))
-        })?;
-        let total = graph.steps().len();
-        let coordinate = match node {
-            Some(value) if (1..=total).contains(&value) => value,
-            Some(_) => {
-                return Err(JobError::Unknown(format!(
-                    "job {id} node is outside 1..={total}"
-                )));
-            }
-            None if total == 1 => 1,
-            None => {
-                return Err(JobError::Unknown(format!(
-                    "job {id} has {total} nodes; specify node"
-                )));
-            }
-        };
-        let tool = graph.steps()[coordinate - 1].tool;
-        let shell = tool.native().is_none();
-        let selected = stream.unwrap_or(if shell {
-            JobOutputStream::Stdout
-        } else {
-            JobOutputStream::Result
-        });
-        if !shell && selected != JobOutputStream::Result {
-            return Err(JobError::Unknown(format!(
-                "native job node {coordinate} exposes only result"
-            )));
-        }
-        Ok((Some(shared.manager.clone()), coordinate, selected))
-    }
-
-    /// Graph-aware output projection. Existing one-shell compatibility entries
-    /// retain their old stdout/stderr behavior; shared Jobs use structural node
-    /// selection and the canonical shared output streams.
-    fn standalone_output_ready(
-        &self,
-        id: &str,
-        node: Option<usize>,
-        stream: Option<JobOutputStream>,
-        offset: u64,
-    ) -> JobResult<bool> {
-        let (shared, coordinate, selected) = self.resolve_output_target(id, node, stream)?;
-        if let Some(manager) = shared {
-            let settled = || -> JobResult<bool> {
-                if let Some(node) = node {
-                    return manager
-                        .node_state(id, node)
-                        .map(|state| matches!(state, SharedNodeState::Terminal { .. }))
-                        .map_err(|error| {
-                            JobError::Unknown(format!("unavailable Graph node: {error:?}"))
-                        });
-                }
-                let state = self.inner.state.lock().expect("job manager lock");
-                let entry = state
-                    .available(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-                Ok(entry.status().terminal())
-            };
-            return match manager.output_summary(id, coordinate, selected.shared()) {
-                Ok((summary, writer_finished)) => {
-                    if summary.retained_bytes > offset || summary.truncated || writer_finished {
-                        Ok(true)
-                    } else {
-                        settled()
-                    }
-                }
-                // A skipped/failed Graph node may have no stream at all.
-                // Its own terminal state ends the wait, not a slow sibling.
-                Err(aw_tools::filesystem::job_manager::Error::OutputMissing) => settled(),
-                Err(aw_tools::filesystem::job_manager::Error::OutputReleased) => Ok(true),
-                Err(error) => Err(JobError::Internal(anyhow!(
-                    "cannot observe job {id} output before wait: {error:?}"
-                ))),
-            };
-        }
-
-        let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        let legacy = selected
-            .legacy()
-            .ok_or_else(|| JobError::Unknown("legacy Process has no result stream".into()))?;
-        let stored = entry.completion.as_ref().map_or_else(
-            || stored_len(stream_path(entry, legacy), None),
-            |completion| match legacy {
-                JobStream::Stdout => completion.stdout.stored_bytes,
-                JobStream::Stderr => completion.stderr.stored_bytes,
-            },
-        );
-        let truncated = entry
-            .completion
-            .as_ref()
-            .is_some_and(|completion| match legacy {
-                JobStream::Stdout => completion.stdout.truncated,
-                JobStream::Stderr => completion.stderr.truncated,
-            });
-        Ok(stored > offset || truncated || entry.status().terminal())
-    }
-
-    pub(crate) fn standalone_is_graph(&self, id: &str) -> JobResult<bool> {
+    ) -> JobResult<(OutputTarget<'a>, Arc<Notify>)> {
         sweep_expired(&self.inner);
         let state = self.inner.state.lock().expect("job manager lock");
         let entry = state
             .available(id)
+            .filter(|e| e.disposition.exposed())
             .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        Ok(entry.shared_graph_authoritative)
+        let target = if entry.shared_job.is_some() {
+            let target = self
+                .inner
+                .shared_jobs
+                .resolve_read_parts(id, node, stream, ShellNodeDefault::Stdout)
+                .map_err(|error| {
+                    JobError::Unknown(format!("unavailable Job output target: {error:?}"))
+                })?;
+            OutputTarget::Shared(target)
+        } else {
+            if node.is_some_and(|n| n != 1) {
+                return Err(JobError::Unknown(format!(
+                    "legacy shell job {id} has only node 1"
+                )));
+            }
+            OutputTarget::Legacy(match stream {
+                None | Some(JobOutputStream::Stdout) => JobStream::Stdout,
+                Some(JobOutputStream::Stderr) => JobStream::Stderr,
+                Some(JobOutputStream::Result) => {
+                    return Err(JobError::Unknown(
+                        "legacy Process has no result stream".into(),
+                    ));
+                }
+            })
+        };
+        Ok((target, entry.notify.clone()))
     }
 
-    fn record_standalone_delivery(
+    // Keep the original product admission live across the publication boundary,
+    // not across a wait, disk read, or serialization.
+    fn with_current_job<T>(
         &self,
         id: &str,
-        coordinate: usize,
-        stream: JobOutputStream,
-        rendered: &str,
-    ) -> JobResult<()> {
-        let page: serde_json::Value = serde_json::from_str(rendered).map_err(|error| {
-            JobError::Internal(anyhow!(
-                "cannot inspect rendered jobs_read page for delivery fence: {error}"
-            ))
-        })?;
-        let start = page
-            .get("offset")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| JobError::Internal(anyhow!("jobs_read page is missing raw offset")))?;
-        let through = page
-            .get("next_offset")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|through| *through >= start)
-            .ok_or_else(|| {
-                JobError::Internal(anyhow!(
-                    "jobs_read page has invalid next_offset delivery evidence"
-                ))
-            })?;
+        admission: &Arc<Notify>,
+        publish: impl FnOnce(&mut JobEntry) -> JobResult<T>,
+    ) -> JobResult<T> {
+        sweep_expired(&self.inner);
         let mut state = self.inner.state.lock().expect("job manager lock");
         let entry = state
             .available_mut(id)
+            .filter(|e| e.disposition.exposed() && Arc::ptr_eq(admission, &e.notify))
             .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        use std::collections::hash_map::Entry;
-        // Only a contiguous, *observed* prefix is ACKable. An out-of-order
-        // page does not certify any prefix, including an empty offset-0 ACK.
-        // Retire this host-side fence after adopting AW's reviewed owner proof.
-        match entry.delivered_through.entry((coordinate, stream)) {
-            Entry::Vacant(vacant) if start == 0 => {
-                vacant.insert(through);
+        publish(entry)
+    }
+
+    async fn legacy_page(
+        &self,
+        id: &str,
+        stream: JobStream,
+        request: OutputPageRequest,
+        admission: &Arc<Notify>,
+        wait_ms: u64,
+    ) -> JobResult<CallToolResult> {
+        if let OutputPosition::Absolute(offset) = request.position
+            && wait_ms > 0
+        {
+            let deadline = TokioInstant::now() + Duration::from_millis(wait_ms);
+            loop {
+                let notified = admission.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let ready = {
+                    let state = self.inner.state.lock().expect("job manager lock");
+                    let entry = state
+                        .available(id)
+                        .filter(|e| Arc::ptr_eq(&e.notify, admission))
+                        .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+                    entry.status().terminal()
+                        || stored_len(stream_path(entry, stream), None) > offset
+                };
+                if ready || tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
             }
-            Entry::Occupied(mut present) if start <= *present.get() => {
-                *present.get_mut() = (*present.get()).max(through);
-            }
-            _ => {}
         }
-        Ok(())
+        let ProjectedPage {
+            result,
+            start,
+            through,
+        } = self.snapshot_page(id, stream, request)?;
+        self.with_current_job(id, admission, |entry| {
+            use std::collections::hash_map::Entry;
+            // Legacy entries alone need a local contiguous delivery fence.
+            match entry.delivered_through.entry(stream) {
+                Entry::Vacant(v) if start == 0 => {
+                    v.insert(through);
+                }
+                Entry::Occupied(mut v) if start <= *v.get() => {
+                    *v.get_mut() = (*v.get()).max(through);
+                }
+                _ => {}
+            }
+            Ok(result)
+        })
     }
 
     fn require_standalone_delivery(
-        &self,
-        id: &str,
-        coordinate: usize,
-        stream: JobOutputStream,
+        entry: &JobEntry,
+        stream: JobStream,
         through: u64,
     ) -> JobResult<()> {
-        let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
         let delivered = entry
             .delivered_through
-            .get(&(coordinate, stream))
+            .get(&stream)
             .copied()
             .ok_or_else(|| {
                 if through == 0 {
@@ -5088,348 +5037,128 @@ impl JobManager {
         Ok(())
     }
 
-    pub(crate) fn standalone_graph_result_page(
-        &self,
-        id: &str,
-        offset: i64,
-        requested_bytes: RawPageBytes,
-        response_ceiling: SerializedResultBytes,
-        base64: bool,
-    ) -> JobResult<String> {
-        sweep_expired(&self.inner);
-        {
-            let state = self.inner.state.lock().expect("job manager lock");
-            let entry = state
-                .available(id)
-                .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-            if !entry.shared_graph_authoritative {
-                return Err(JobError::Unknown(
-                    "Process Job root has no synthesized Graph result".into(),
-                ));
-            }
-        }
-        let render_limit = 16 * 1024 * 1024;
-        let rendered = self
-            .inner
-            .shared_jobs
-            .render_graph_result(id, render_limit)
-            .map_err(|error| match error {
-                aw_tools::filesystem::job_manager::Error::Busy => {
-                    JobError::Unknown("Graph result is not terminal".into())
-                }
-                other => JobError::Internal(anyhow!("Graph result projection failed: {other:?}")),
-            })?
-            .ok_or_else(|| {
-                JobError::Unknown(
-                    "Graph aggregate result is too large; read exact n:<coordinate> refs".into(),
-                )
-            })?;
-        let bytes = rendered.as_bytes();
-        let offset = snapshot_offset(offset, bytes.len() as u64, requested_bytes);
-        let start = usize::try_from(offset)
-            .ok()
-            .filter(|offset| *offset <= bytes.len())
-            .ok_or_else(|| JobError::Unknown("jobs_read offset is past Graph result".into()))?;
-        let end = start.saturating_add(requested_bytes.get()).min(bytes.len());
-        let snapshot = OutputSnapshot {
-            path: PathBuf::new(),
-            terminal: true,
-            stored: bytes.len() as u64,
-            total: Some(bytes.len() as u64),
-            truncated: false,
-            released: false,
-        };
-        let render = OutputPageRender {
-            id,
-            node: None,
-            stream: JobOutputStream::Result.label(),
-            offset,
-            stored_bytes: snapshot.stored,
-            total_bytes: snapshot.total,
-            truncated: false,
-            released: false,
-            base64,
-        };
-        fit_shared_output_page(&render, &bytes[start..end], &snapshot, response_ceiling)
-            .map(|(rendered, _)| rendered)
-            .map_err(JobError::Internal)
-    }
-
-    pub(crate) async fn standalone_graph_result_page_wait(
-        &self,
-        id: &str,
-        offset: i64,
-        requested_bytes: RawPageBytes,
-        response_ceiling: SerializedResultBytes,
-        base64: bool,
-        wait_ms: u64,
-    ) -> JobResult<String> {
-        validate_read_wait(offset, wait_ms)?;
-        if wait_ms == 0 {
-            return self.standalone_graph_result_page(
-                id,
-                offset,
-                requested_bytes,
-                response_ceiling,
-                base64,
-            );
-        }
-        let deadline = TokioInstant::now()
-            .checked_add(Duration::from_millis(wait_ms))
-            .ok_or_else(|| JobError::Unknown("jobs_read wait window overflow".into()))?;
-        loop {
-            let (notify, terminal) = {
-                sweep_expired(&self.inner);
-                let state = self.inner.state.lock().expect("job manager lock");
-                let entry = state
-                    .available(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-                if !entry.shared_graph_authoritative {
-                    return Err(JobError::Unknown(
-                        "Process Job root has no synthesized Graph result".into(),
-                    ));
-                }
-                (entry.notify.clone(), entry.status().terminal())
-            };
-            if terminal {
-                return self.standalone_graph_result_page(
-                    id,
-                    offset,
-                    requested_bytes,
-                    response_ceiling,
-                    base64,
-                );
-            }
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let terminal_after_subscribe = {
-                let state = self.inner.state.lock().expect("job manager lock");
-                state
-                    .available(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?
-                    .status()
-                    .terminal()
-            };
-            if terminal_after_subscribe {
-                continue;
-            }
-            if TokioInstant::now() >= deadline
-                || tokio::time::timeout_at(deadline, notified.as_mut())
-                    .await
-                    .is_err()
-            {
-                return self.standalone_graph_result_page(
-                    id,
-                    offset,
-                    requested_bytes,
-                    response_ceiling,
-                    base64,
-                );
-            }
-        }
-    }
-
     pub(crate) async fn output_node_page_wait(
         &self,
         id: &str,
         request: OutputPageRequest,
         wait_ms: u64,
-    ) -> JobResult<String> {
-        validate_read_wait(request.offset, wait_ms)?;
-        if wait_ms == 0 {
-            return self.output_node_page(id, request);
-        }
-        let deadline = TokioInstant::now()
-            .checked_add(Duration::from_millis(wait_ms))
-            .ok_or_else(|| JobError::Unknown("jobs_read wait window overflow".into()))?;
-        loop {
-            let notify = {
-                sweep_expired(&self.inner);
-                let state = self.inner.state.lock().expect("job manager lock");
-                state
-                    .available(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?
-                    .notify
-                    .clone()
-            };
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if self.standalone_output_ready(
-                id,
-                request.node,
-                request.stream,
-                request.offset as u64,
-            )? {
-                return self.output_node_page(id, request);
+    ) -> JobResult<CallToolResult> {
+        let (target, admission) = self.resolve_output_target(id, request.node, request.stream)?;
+        let wait = Duration::from_millis(wait_ms);
+        let manager = &self.inner.shared_jobs;
+        let stream = match target {
+            OutputTarget::Legacy(stream) => {
+                return self
+                    .legacy_page(id, stream, request, &admission, wait_ms)
+                    .await;
             }
-            if TokioInstant::now() >= deadline {
-                return self.output_node_page(id, request);
+            OutputTarget::Shared(ReadTarget::Graph(graph)) => {
+                if wait_ms > 0
+                    && let Ok(result) = tokio::time::timeout(wait, graph.wait()).await
+                {
+                    result.map_err(output_error)?;
+                }
+                let rendered = graph
+                    .render(16 * 1024 * 1024)
+                    .map_err(|error| match error {
+                        OutputError::Busy => {
+                            JobError::Unknown("Graph result is not terminal".into())
+                        }
+                        other => output_error(other),
+                    })?
+                    .ok_or_else(|| {
+                        JobError::Unknown(
+                            "Graph aggregate result is too large; read exact n:<coordinate> refs"
+                                .into(),
+                        )
+                    })?;
+                let total = rendered.len() as u64;
+                let offset = request.snapshot_offset(total);
+                if offset > total {
+                    return Err(JobError::Unknown(
+                        "jobs_read offset is past Graph result".into(),
+                    ));
+                }
+                let start = offset as usize;
+                let end = start
+                    .saturating_add(request.requested_bytes.get())
+                    .min(rendered.len());
+                let page = OutputPage {
+                    offset,
+                    bytes: if start == 0 && end == rendered.len() {
+                        rendered.into_bytes()
+                    } else {
+                        rendered.as_bytes()[start..end].to_vec()
+                    },
+                    next_offset: (end < total as usize).then_some(end as u64),
+                    writer_finished: true,
+                    truncated: false,
+                    observed_bytes: total,
+                    retained_bytes: total,
+                    source: OutputSource::Materialized,
+                };
+                let projected =
+                    PageProjection::new(id, None, "result", request)?.snapshot(page, false)?;
+                return self.with_current_job(id, &admission, |_| Ok(projected.result));
             }
-            if tokio::time::timeout_at(deadline, notified.as_mut())
-                .await
-                .is_err()
-            {
-                return self.output_node_page(id, request);
-            }
-        }
-    }
-
-    pub(crate) fn output_node_page(
-        &self,
-        id: &str,
-        request: OutputPageRequest,
-    ) -> JobResult<String> {
-        let OutputPageRequest {
-            node,
-            stream,
-            offset,
-            requested_bytes,
-            response_ceiling,
-            base64,
-        } = request;
-        sweep_expired(&self.inner);
-        let (shared, coordinate, selected) = self.resolve_output_target(id, node, stream)?;
-        let Some(manager) = shared else {
-            let rendered = self.output_page(
-                id,
-                selected.legacy().expect("legacy target validated"),
-                offset,
-                requested_bytes,
-                response_ceiling,
-                base64,
-            )?;
-            self.record_standalone_delivery(id, coordinate, selected, &rendered)?;
-            return Ok(rendered);
+            OutputTarget::Shared(ReadTarget::Stream(stream)) => stream,
         };
-        let owner = manager.job_output_owner(id).map_err(|error| {
-            JobError::Internal(anyhow!(
-                "cannot derive shared Job output owner for {id}: {error:?}"
-            ))
-        })?;
-        let owner_state = match manager.output_owner_state(id, coordinate, selected.shared(), owner)
+        if wait_ms > 0
+            && let OutputPosition::Absolute(offset) = request.position
+            && let Ok(result) = tokio::time::timeout(wait, stream.wait_for(offset)).await
         {
-            Ok(state) => state,
-            Err(aw_tools::filesystem::job_manager::Error::OutputMissing) => {
-                let absent_after_settlement = matches!(
+            result.map_err(output_error)?;
+        }
+        let owner = manager.job_output_owner(id).map_err(output_error)?;
+        let coordinate = stream.coordinate();
+        let selected = stream.stream();
+        let label = stream_label(selected);
+        let projection = PageProjection::new(id, Some(coordinate), label, request)?;
+        let staged = match stream.stage(owner, request.position, request.requested_bytes) {
+            Ok(page) => page,
+            Err(OutputError::OutputMissing) => {
+                let detail = if matches!(
                     manager.node_state(id, coordinate),
                     Ok(SharedNodeState::Terminal { .. })
-                );
-                let detail = if absent_after_settlement {
+                ) {
                     "has no retained output after settlement"
                 } else {
                     "output is not available yet"
                 };
                 return Err(JobError::Unknown(format!(
-                    "job {id} node {coordinate} {} {detail}",
-                    selected.label()
+                    "job {id} node {coordinate} {label} {detail}"
                 )));
             }
-            Err(error) => {
-                return Err(JobError::Internal(anyhow!(
-                    "cannot inspect job {id} node {coordinate} {} output owner: {error:?}",
-                    selected.label()
-                )));
-            }
-        };
-        let position = if offset < 0 {
-            OutputPosition::Tail(offset.unsigned_abs())
-        } else {
-            OutputPosition::Absolute(offset as u64)
-        };
-        let (summary, _) = match manager.output_summary(id, coordinate, selected.shared()) {
-            Ok(value) => value,
-            Err(aw_tools::filesystem::job_manager::Error::OutputReleased) => {
-                if position == OutputPosition::Absolute(owner_state.through) {
-                    let offset = owner_state.through;
-                    return OutputPageRender {
-                        id,
-                        node: Some(coordinate),
-                        stream: selected.label(),
-                        offset,
-                        stored_bytes: owner_state.through,
-                        total_bytes: None,
-                        truncated: false,
-                        released: true,
-                        base64,
-                    }
-                    .render(offset, true, &[])
-                    .map_err(JobError::Internal);
+            Err(OutputError::OutputReleased) => {
+                let state = manager
+                    .output_owner_state(id, coordinate, selected, owner)
+                    .map_err(output_error)?;
+                if !state.released || request.position != OutputPosition::Absolute(state.through) {
+                    return Err(JobError::Unknown(format!(
+                        "job {id} node {coordinate} {label} output was already acknowledged and released"
+                    )));
                 }
-                return Err(JobError::Unknown(format!(
-                    "job {id} node {coordinate} {} output was already acknowledged and released",
-                    selected.label()
-                )));
+                let page = OutputPage {
+                    offset: state.through,
+                    bytes: Vec::new(),
+                    next_offset: None,
+                    writer_finished: true,
+                    observed_bytes: state.through,
+                    retained_bytes: state.through,
+                    truncated: false,
+                    source: OutputSource::Pending,
+                };
+                let projected = projection.snapshot(page, true)?;
+                return self.with_current_job(id, &admission, |_| Ok(projected.result));
             }
-            Err(error) => {
-                return Err(JobError::Internal(anyhow!(
-                    "cannot inspect job {id} node {coordinate} {} output: {error:?}",
-                    selected.label()
-                )));
-            }
+            Err(error) => return Err(output_error(error)),
         };
-        if matches!(position, OutputPosition::Absolute(n) if n > summary.retained_bytes) {
-            return Err(JobError::Unknown(format!(
-                "job {id} node {coordinate} {} offset {offset} exceeds retained output {}",
-                selected.label(),
-                summary.retained_bytes
-            )));
-        }
-        let page = manager
-            .output_page_for_owner_at(
-                id,
-                coordinate,
-                selected.shared(),
-                owner,
-                position,
-                requested_bytes.get(),
-            )
-            .map_err(|error| {
-                JobError::Internal(anyhow!(
-                    "job {id} node {coordinate} {} page failed: {error:?}",
-                    selected.label()
-                ))
-            })?;
-        let snapshot = OutputSnapshot {
-            path: PathBuf::new(),
-            terminal: page.writer_finished,
-            stored: page.retained_bytes,
-            total: Some(page.total_bytes),
-            truncated: page.truncated,
-            released: owner_state.released,
-        };
-        let render = OutputPageRender {
-            id,
-            node: Some(coordinate),
-            stream: selected.label(),
-            offset: page.offset,
-            stored_bytes: snapshot.stored,
-            total_bytes: snapshot.total,
-            truncated: snapshot.truncated,
-            released: snapshot.released,
-            base64,
-        };
-        let (rendered, credited) =
-            fit_shared_output_page(&render, &page.bytes, &snapshot, response_ceiling)
-                .map_err(JobError::Internal)?;
-        manager
-            .record_delivered_output(
-                id,
-                coordinate,
-                selected.shared(),
-                owner,
-                page.offset,
-                credited,
-            )
-            .map_err(|error| {
-                JobError::Internal(anyhow!(
-                    "cannot record delivered job {id} node {coordinate} {} prefix: {error:?}",
-                    selected.label()
-                ))
-            })?;
-        Ok(rendered)
+        let pending = staged
+            .fit(request.encoding, |facts, chunk| {
+                projection.project(facts, chunk, false)
+            })?
+            .ok_or_else(no_page_room)?;
+        self.with_current_job(id, &admission, |_| pending.commit().map_err(output_error))
     }
 
     pub(crate) fn acknowledge_node_output(
@@ -5439,59 +5168,33 @@ impl JobManager {
         stream: Option<JobOutputStream>,
         offset: u64,
     ) -> JobResult<SharedOutputAck> {
-        sweep_expired(&self.inner);
-        if node.is_none() && self.standalone_is_graph(id)? {
-            return Err(JobError::Unknown(
-                "Graph root result is a synthesized aggregate; ACK an exact j:<handle>/n:<coordinate> retained result instead".into(),
-            ));
-        }
-        let (shared, coordinate, selected) = self.resolve_output_target(id, node, stream)?;
-        let Some(manager) = shared else {
-            self.require_standalone_delivery(id, coordinate, selected, offset)?;
-            let legacy = selected.legacy().expect("legacy target validated");
-            let before = {
-                let state = self.inner.state.lock().expect("job manager lock");
-                let entry = state
-                    .available(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-                match legacy {
-                    JobStream::Stdout => entry.stdout_consumed,
-                    JobStream::Stderr => entry.stderr_consumed,
-                }
-            };
-            self.acknowledge_output(id, legacy, offset)?;
-            let released = {
-                let state = self.inner.state.lock().expect("job manager lock");
-                let entry = state
-                    .available(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-                match legacy {
-                    JobStream::Stdout => entry.stdout_released,
-                    JobStream::Stderr => entry.stderr_released,
-                }
-            };
-            return Ok(SharedOutputAck {
-                changed: offset > before,
-                released,
-            });
+        let (target, admission) = self.resolve_output_target(id, node, stream)?;
+        let (coordinate, selected) = match target {
+            OutputTarget::Shared(ReadTarget::Graph(_)) => {
+                return Err(JobError::Unknown(
+                    "Graph root result is a synthesized aggregate; ACK an exact j:<handle>/n:<coordinate> retained result instead".into(),
+                ));
+            }
+            OutputTarget::Shared(ReadTarget::Stream(stream)) => {
+                (stream.coordinate(), stream.stream())
+            }
+            OutputTarget::Legacy(stream) => {
+                return self.with_current_job(id, &admission, |entry| {
+                    Self::require_standalone_delivery(entry, stream, offset)?;
+                    Self::acknowledge_legacy(entry, stream, offset)
+                });
+            }
         };
+        let manager = &self.inner.shared_jobs;
         let owner = manager.job_output_owner(id).map_err(|error| {
             JobError::Internal(anyhow!(
                 "cannot derive shared Job output owner for {id}: {error:?}"
             ))
         })?;
-        let ack = match manager.acknowledge_delivered_output(
-            id,
-            coordinate,
-            selected.shared(),
-            owner,
-            offset,
-        ) {
-            Ok(ack) => ack,
-            Err(aw_tools::filesystem::job_manager::Error::OutputReleased) => SharedOutputAck {
-                changed: false,
-                released: true,
-            },
+        let ack = match manager
+            .acknowledge_delivered_output(id, coordinate, selected, owner, offset)
+        {
+            Ok(ack) | Err(OutputError::OutputAckCommitted(ack)) => ack,
             Err(aw_tools::filesystem::job_manager::Error::InvalidOutput) => {
                 return Err(JobError::Unknown(format!(
                     "jobs_ack offset {offset} exceeds bytes delivered by jobs_read for this exact output owner"
@@ -5511,16 +5214,11 @@ impl JobManager {
             Err(error) => {
                 return Err(JobError::Internal(anyhow!(
                     "job {id} node {coordinate} {} acknowledgement failed: {error:?}",
-                    selected.label()
+                    stream_label(selected)
                 )));
             }
         };
-        let mut state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available_mut(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        entry.output_cleanup_requested = true;
-        maybe_release_output(entry);
+        self.finish_ack_cleanup(id, &admission);
         Ok(ack)
     }
 
@@ -5531,15 +5229,20 @@ impl JobManager {
         stream: Option<JobOutputStream>,
     ) -> JobResult<SharedOutputAck> {
         sweep_expired(&self.inner);
-        let (manager, graph) = {
+        let (manager, graph, admission) = {
             let state = self.inner.state.lock().expect("job manager lock");
             let entry = state
                 .available(id)
+                .filter(|e| e.disposition.exposed())
                 .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
             let shared = entry.shared_job.as_ref().ok_or_else(|| {
                 JobError::Unknown("terminal Finish requires canonical shared Job output".into())
             })?;
-            (shared.manager.clone(), entry.shared_graph_authoritative)
+            (
+                shared.manager.clone(),
+                entry.shared_graph_authoritative,
+                entry.notify.clone(),
+            )
         };
         if graph && node.is_none() && stream.is_some() {
             return Err(JobError::Unknown(
@@ -5552,13 +5255,8 @@ impl JobManager {
                 "cannot derive shared Job output owner for {id}: {error:?}"
             ))
         })?;
-        let ack = match manager.finish_output_for_owner(
-            id,
-            node,
-            stream.map(JobOutputStream::shared),
-            owner,
-        ) {
-            Ok(ack) => ack,
+        let ack = match manager.finish_output_for_owner(id, node, stream, owner) {
+            Ok(ack) | Err(OutputError::OutputAckCommitted(ack)) => ack,
             Err(aw_tools::filesystem::job_manager::Error::Busy) => {
                 return Err(JobError::Unknown(
                     "Job output is not yet terminal; inspect with jobs_get before finishing".into(),
@@ -5575,13 +5273,21 @@ impl JobManager {
                 )));
             }
         };
-        let mut state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available_mut(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        entry.output_cleanup_requested = true;
-        maybe_release_output(entry);
+        self.finish_ack_cleanup(id, &admission);
         Ok(ack)
+    }
+
+    // A committed ACK remains a fact even when retention expires during cleanup.
+    fn finish_ack_cleanup(&self, id: &str, admission: &Arc<Notify>) {
+        let mut state = self.inner.state.lock().expect("job manager lock");
+        if let Some(entry) = state
+            .jobs
+            .get_mut(id)
+            .filter(|entry| Arc::ptr_eq(&entry.notify, admission))
+        {
+            entry.output_cleanup_requested = true;
+            maybe_release_output(entry);
+        }
     }
 
     fn finalize_task_result_ts(&self, id: &str) -> JobResult<u64> {
@@ -5718,16 +5424,6 @@ impl JobManager {
         };
         Ok(DetailedTask::new(task, payload))
     }
-}
-
-#[derive(Debug)]
-struct OutputSnapshot {
-    path: PathBuf,
-    terminal: bool,
-    stored: u64,
-    total: Option<u64>,
-    truncated: bool,
-    released: bool,
 }
 
 enum ToolResultOutput {
@@ -6098,240 +5794,107 @@ fn result_object(result: CallToolResult) -> JsonObject {
         .clone()
 }
 
-fn job_output_payload_ceiling(response_ceiling: SerializedResultBytes) -> Result<usize> {
-    let response_ceiling = response_ceiling.get();
-    let reserve = JOB_OUTPUT_RESPONSE_RESERVE.min(response_ceiling / 4);
-    let payload = response_ceiling.saturating_sub(reserve);
-    if payload == 0 {
-        bail!("job output response ceiling leaves no payload room");
-    }
-    Ok(payload)
-}
-
-fn double_json_data_len(text: &str) -> usize {
-    text.chars()
-        .map(|ch| match ch {
-            '"' | '\\' => 4,
-            '\u{08}' | '\t' | '\n' | '\u{0c}' | '\r' => 3,
-            ch if ch <= '\u{1f}' => 7,
-            ch => ch.len_utf8(),
-        })
-        .sum()
-}
-
+#[cfg(test)]
 fn serialized_tool_result_len(page: &str) -> Result<usize> {
     Ok(crate::mcp::serialized_text_tool_result_len(page))
 }
 
-fn fit_output_page(
-    id: &str,
-    stream: JobStream,
-    offset: u64,
-    bytes: &[u8],
-    snapshot: &OutputSnapshot,
-    response_ceiling: SerializedResultBytes,
-    base64: bool,
-) -> Result<String> {
-    let payload_ceiling = job_output_payload_ceiling(response_ceiling)?;
-    let render = OutputPageRender {
-        id,
-        node: None,
-        stream: stream.label(),
-        offset,
-        stored_bytes: snapshot.stored,
-        total_bytes: snapshot.total,
-        truncated: snapshot.truncated,
-        released: snapshot.released,
-        base64,
-    };
-    // Measure the largest metadata form once. `next_offset <= stored_bytes`, and
-    // `false` is one byte longer than `true`, so every real page has at least
-    // this much room left for data.
-    let empty = render.render(snapshot.stored, false, &[])?;
-    let fixed = serialized_tool_result_len(&empty)?;
-    if fixed > payload_ceiling {
-        bail!("job output metadata leaves no room under the response ceiling");
-    }
-    let data_budget = payload_ceiling - fixed;
-
-    let take = if base64 {
-        // Base64 characters need no JSON escaping at either nesting level.
-        let groups = data_budget / 4;
-        bytes.len().min(groups.saturating_mul(3))
-    } else if let Ok(text) = std::str::from_utf8(bytes) {
-        // Valid UTF-8 is the common shell-output path. Count the exact extra
-        // bytes after the inner page JSON and outer CallToolResult JSON escapes,
-        // preserving a source-byte boundary without repeated serialization.
-        let mut used = 0_usize;
-        let mut take = 0_usize;
-        for (index, ch) in text.char_indices() {
-            let cost = double_json_data_len(ch.encode_utf8(&mut [0; 4]));
-            let Some(next) = used.checked_add(cost) else {
-                break;
-            };
-            if next > data_budget {
-                break;
-            }
-            used = next;
-            take = index + ch.len_utf8();
-        }
-        take
-    } else {
-        // Invalid UTF-8 is uncommon and `from_utf8_lossy` changes byte-to-text
-        // correspondence. Keep the exact, simple fallback for that case only.
-        let fallback = |take: usize| {
-            let next = offset + take as u64;
-            render.render(
-                next,
-                snapshot.terminal && next >= snapshot.stored,
-                &bytes[..take],
-            )
-        };
-        let mut low = 0_usize;
-        let mut high = bytes.len();
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            if serialized_tool_result_len(&fallback(middle)?)? <= payload_ceiling {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        text_page_boundary(bytes, low)
-    };
-
-    if take == 0 && !bytes.is_empty() {
-        bail!("job output metadata leaves no room under the response ceiling");
-    }
-    let next = offset + take as u64;
-    let rendered = render.render(
-        next,
-        snapshot.terminal && next >= snapshot.stored,
-        &bytes[..take],
-    )?;
-    if serialized_tool_result_len(&rendered)? > payload_ceiling {
-        bail!("job output MCP result exceeded its reserved response budget");
-    }
-    Ok(rendered)
+struct ProjectedPage {
+    result: CallToolResult,
+    start: u64,
+    through: u64,
 }
 
-fn fit_shared_output_page(
-    render: &OutputPageRender<'_>,
-    bytes: &[u8],
-    snapshot: &OutputSnapshot,
-    response_ceiling: SerializedResultBytes,
-) -> Result<(String, usize)> {
-    let payload_ceiling = job_output_payload_ceiling(response_ceiling)?;
-    let offset = render.offset;
-    let base64 = render.base64;
-    let empty = render.render(snapshot.stored, false, &[])?;
-    let fixed = serialized_tool_result_len(&empty)?;
-    if fixed > payload_ceiling {
-        bail!("job output metadata leaves no room under the response ceiling");
+struct PageProjection<'a> {
+    id: &'a str,
+    node: Option<usize>,
+    stream: &'static str,
+    encoding: JobReadEncoding,
+    envelope: aw_mcp_protocol::ResultProjection,
+}
+
+impl<'a> PageProjection<'a> {
+    fn new(
+        id: &'a str,
+        node: Option<usize>,
+        stream: &'static str,
+        request: OutputPageRequest,
+    ) -> JobResult<Self> {
+        Ok(Self {
+            id,
+            node,
+            stream,
+            encoding: request.encoding,
+            envelope: crate::mcp::result_projection(
+                OperationId::JobsRead,
+                None,
+                request.response_ceiling,
+            )
+            .map_err(|error| anyhow!("{error}"))?,
+        })
     }
-    let data_budget = payload_ceiling - fixed;
-    let take = if base64 {
-        bytes.len().min((data_budget / 4).saturating_mul(3))
-    } else if let Ok(text) = std::str::from_utf8(bytes) {
-        let mut used = 0usize;
-        let mut take = 0usize;
-        for (index, ch) in text.char_indices() {
-            let cost = double_json_data_len(ch.encode_utf8(&mut [0; 4]));
-            let Some(next) = used.checked_add(cost) else {
-                break;
-            };
-            if next > data_budget {
-                break;
-            }
-            used = next;
-            take = index + ch.len_utf8();
+
+    fn snapshot(&self, page: OutputPage, released: bool) -> JobResult<ProjectedPage> {
+        let facts = page.facts();
+        let (result, represented) = page
+            .fit(self.encoding, |chunk| self.project(&facts, chunk, released))?
+            .ok_or_else(no_page_room)?;
+        Ok(ProjectedPage {
+            result,
+            start: page.offset,
+            through: page.offset + represented as u64,
+        })
+    }
+
+    fn project(
+        &self,
+        facts: &OutputFacts,
+        chunk: OutputChunk<'_>,
+        released: bool,
+    ) -> Result<Option<CallToolResult>> {
+        let page = serde_json::to_string(&JobOutputPage {
+            job_id: self.id,
+            node: self.node,
+            stream: self.stream,
+            offset: facts.offset,
+            next_offset: chunk.next_offset,
+            stored_bytes: facts.retained_bytes,
+            total_bytes: facts.exact_total(),
+            complete: chunk.retained_complete,
+            truncated: facts.truncated,
+            released,
+            encoding: match self.encoding {
+                JobReadEncoding::Text => "utf8_lossy",
+                JobReadEncoding::Base64 => "base64",
+            },
+            data: chunk.data,
+        })?;
+        Ok(self
+            .envelope
+            .try_exact(CallToolResult::success(vec![ContentBlock::text(page)]))?)
+    }
+}
+
+fn output_error(error: OutputError) -> JobError {
+    match error {
+        OutputError::InvalidOutput => {
+            JobError::Unknown("invalid offset or unavailable Job output".into())
         }
-        take
-    } else {
-        let mut low = 0usize;
-        let mut high = bytes.len();
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            let next = offset + middle as u64;
-            let page = render.render(
-                next,
-                snapshot.terminal && next >= snapshot.stored,
-                &bytes[..middle],
-            )?;
-            if serialized_tool_result_len(&page)? <= payload_ceiling {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
+        OutputError::ReplayUnknown => {
+            JobError::Unknown("Job effect is unknown; reconcile before reading output".into())
         }
-        text_page_boundary(bytes, low)
-    };
-    if take == 0 && !bytes.is_empty() {
-        bail!("job output metadata leaves no room under the response ceiling");
+        other => JobError::Internal(anyhow!("Job output unavailable: {other:?}")),
     }
-    let next = offset + take as u64;
-    let rendered = render.render(
-        next,
-        snapshot.terminal && next >= snapshot.stored,
-        &bytes[..take],
-    )?;
-    if serialized_tool_result_len(&rendered)? > payload_ceiling {
-        bail!("job output MCP result exceeded its reserved response budget");
-    }
-    Ok((rendered, take))
+}
+
+fn no_page_room() -> JobError {
+    JobError::Unknown("job output metadata leaves no room under the response ceiling".into())
 }
 
 fn stream_path(entry: &JobEntry, stream: JobStream) -> &Path {
     match stream {
         JobStream::Stdout => &entry.stdout_path,
         JobStream::Stderr => &entry.stderr_path,
-    }
-}
-
-fn text_page_boundary(bytes: &[u8], take: usize) -> usize {
-    let take = take.min(bytes.len());
-    match std::str::from_utf8(&bytes[..take]) {
-        Ok(_) => take,
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-        Err(_) => take,
-    }
-}
-
-struct OutputPageRender<'a> {
-    id: &'a str,
-    node: Option<usize>,
-    stream: &'static str,
-    offset: u64,
-    stored_bytes: u64,
-    total_bytes: Option<u64>,
-    truncated: bool,
-    released: bool,
-    base64: bool,
-}
-
-impl OutputPageRender<'_> {
-    fn render(&self, next_offset: u64, complete: bool, bytes: &[u8]) -> Result<String> {
-        let data = if self.base64 {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        } else {
-            String::from_utf8_lossy(bytes).into_owned()
-        };
-        serde_json::to_string(&JobOutputPage {
-            job_id: self.id,
-            node: self.node,
-            stream: self.stream,
-            offset: self.offset,
-            next_offset,
-            stored_bytes: self.stored_bytes,
-            total_bytes: self.total_bytes,
-            complete,
-            truncated: self.truncated,
-            released: self.released,
-            encoding: if self.base64 { "base64" } else { "utf8_lossy" },
-            data,
-        })
-        .context("cannot serialize job output page")
     }
 }
 
@@ -6566,14 +6129,14 @@ fn render_status_locked(inner: &JobManagerInner, entry: &JobEntry) -> String {
         "stdout": {
             "stored_bytes": stdout_stored,
             "acknowledged_bytes": stdout_owner.through,
-            "total_bytes": completion.map(|value| value.stdout.total_bytes),
+            "total_bytes": completion.and_then(|value| value.exact_total(JobStream::Stdout)),
             "truncated": completion.is_some_and(|value| value.stdout.truncated),
             "released": stdout_owner.released,
         },
         "stderr": {
             "stored_bytes": stderr_stored,
             "acknowledged_bytes": stderr_owner.through,
-            "total_bytes": completion.map(|value| value.stderr.total_bytes),
+            "total_bytes": completion.and_then(|value| value.exact_total(JobStream::Stderr)),
             "truncated": completion.is_some_and(|value| value.stderr.truncated),
             "released": stderr_owner.released,
         },
@@ -6778,13 +6341,10 @@ pub(crate) fn shared_process_terminal(completion: &JobCompletion) -> SharedProce
             exit: SharedProcessExit::Unknown,
             stop: None,
             occupancy: SharedProcessOccupancy::Unknown,
+            cleanup: None,
             output: SharedProcessOutputMeta {
-                stdout_bytes: completion.stdout.total_bytes,
-                stderr_bytes: completion.stderr.total_bytes,
-                stdout_truncated: completion.stdout.truncated,
-                stderr_truncated: completion.stderr.truncated,
-                stdout_complete: completion.output_complete,
-                stderr_complete: completion.output_complete,
+                stdout: completion.stdout.capture(false),
+                stderr: completion.stderr.capture(false),
             },
         })
 }
@@ -6918,12 +6478,16 @@ fn settle_shared_completion(
                         incomplete: false,
                     })
             } else {
-                inner.shared_jobs.settle_process(
+                let terminal = terminal.expect("non-spawn-failure process terminal");
+                inner.shared_jobs.settle_process_with_status(
                     id,
-                    1,
-                    SharedNodeState::Running { sequence: running },
-                    terminal.expect("non-spawn-failure process terminal"),
-                    sequence,
+                    aw_tools::filesystem::job_manager::ProcessSettlement {
+                        coordinate: 1,
+                        expected: SharedNodeState::Running { sequence: running },
+                        terminal,
+                        status: terminal.shell_status(),
+                        sequence,
+                    },
                     |_, _| Ok::<_, SharedJournalError>(()),
                 )
             };
@@ -8243,11 +7807,8 @@ mod tests {
                 exit,
                 stop: None,
                 occupancy: SharedProcessOccupancy::Unknown,
-                output: SharedProcessOutputMeta {
-                    stdout_complete: false,
-                    stderr_complete: false,
-                    ..Default::default()
-                },
+                cleanup: None,
+                output: SharedProcessOutputMeta::default(),
             };
             let status = terminal.status();
             assert_eq!(status.primary, expected);
@@ -8261,11 +7822,8 @@ mod tests {
                 SharedProcessStopReason::Cancelled,
             )),
             occupancy: SharedProcessOccupancy::Unknown,
-            output: SharedProcessOutputMeta {
-                stdout_complete: false,
-                stderr_complete: false,
-                ..Default::default()
-            },
+            cleanup: None,
+            output: SharedProcessOutputMeta::default(),
         };
         let status = stopped.status();
         assert_eq!(status.primary, SharedPrimary::Fail);
@@ -8273,7 +7831,7 @@ mod tests {
     }
 
     #[test]
-    fn unproven_cancel_or_timeout_preserves_reason_as_fail_incomplete() {
+    fn unproven_stop_preserves_requested_reason_without_claiming_failure() {
         for (completion, reason) in [
             (
                 JobCompletion::cancelled(StreamSummary::default(), StreamSummary::default()),
@@ -8294,7 +7852,7 @@ mod tests {
                 terminal.stop,
                 Some(SharedProcessStopRecord::unknown(reason))
             );
-            assert_eq!(terminal.status().primary, SharedPrimary::Fail);
+            assert_eq!(terminal.status().primary, SharedPrimary::Unknown);
             assert!(terminal.status().incomplete);
         }
     }
@@ -8919,38 +8477,7 @@ mod tests {
     }
 
     #[test]
-    fn double_escape_cost_matches_rendered_job_page_data_delta() {
-        let samples = [
-            "abc",
-            "\"\\",
-            "a\nb\tc\r",
-            "\u{0001}x\u{001f}",
-            "🙂 café 한글",
-        ];
-        for sample in samples {
-            let render = OutputPageRender {
-                id: "job",
-                node: None,
-                stream: "stdout",
-                offset: 0,
-                stored_bytes: sample.len() as u64,
-                total_bytes: Some(sample.len() as u64),
-                truncated: false,
-                released: false,
-                base64: false,
-            };
-            let empty = render.render(sample.len() as u64, false, &[]).unwrap();
-            let page = render
-                .render(sample.len() as u64, false, sample.as_bytes())
-                .unwrap();
-            let fixed = serialized_tool_result_len(&empty).unwrap();
-            let full = serialized_tool_result_len(&page).unwrap();
-            assert_eq!(full - fixed, double_json_data_len(sample), "{sample:?}");
-        }
-    }
-
-    #[test]
-    fn job_output_page_reserves_response_envelope_space() {
+    fn legacy_page_fits_exact_timestamped_envelope() {
         let manager = JobManager::new(Duration::from_secs(60)).unwrap();
         let job = manager.create_for_test(30).unwrap();
         let data = b"\\\"".repeat(4096);
@@ -8969,23 +8496,25 @@ mod tests {
             ),
         );
         let ceiling = 4096;
-        let payload_ceiling = job_output_payload_ceiling(serialized(ceiling)).unwrap();
         let page = manager
-            .output_page(
+            .snapshot_page(
                 &job.id,
                 JobStream::Stdout,
-                0,
-                raw(usize::MAX),
-                serialized(ceiling),
-                false,
+                OutputPageRequest {
+                    node: None,
+                    stream: None,
+                    position: OutputPosition::Absolute(0),
+                    requested_bytes: raw(usize::MAX),
+                    response_ceiling: serialized(ceiling),
+                    encoding: JobReadEncoding::Text,
+                },
             )
-            .unwrap();
-        let serialized = serialized_tool_result_len(&page).unwrap();
-        assert!(
-            serialized <= payload_ceiling,
-            "serialized MCP result {serialized} > {payload_ceiling}"
-        );
-        let value: serde_json::Value = serde_json::from_str(&page).unwrap();
+            .unwrap()
+            .result;
+        assert!(aw_mcp_protocol::serialized_result_len(&page).unwrap() <= ceiling);
+        assert!(crate::mcp::stored_receipt_ts(&page).is_some());
+        let value: serde_json::Value =
+            serde_json::from_str(&page.content[0].as_text().unwrap().text).unwrap();
         assert!(value["next_offset"].as_u64().unwrap() < data.len() as u64);
     }
 
@@ -11432,10 +10961,10 @@ mod tests {
                         OutputPageRequest {
                             node: None,
                             stream: Some(JobOutputStream::Stdout),
-                            offset,
+                            position: OutputPosition::Absolute(offset),
                             requested_bytes: raw(8),
                             response_ceiling: serialized(4096),
-                            base64: false,
+                            encoding: JobReadEncoding::Text,
                         },
                     )
                     .unwrap(),
@@ -11705,6 +11234,7 @@ mod tests {
         let job = manager.create_for_test(30).unwrap();
         let writers = claim_shared_shell_writers(&manager, &job);
         job.mark_launched().unwrap();
+        manager.expose_compatibility(&job.id).unwrap();
         let bytes = b"quoted\" slash\\ newline\n	";
         let data = bytes.repeat(160);
         assert_eq!(writers.stdout.append(&data).unwrap(), data.len());
@@ -11713,10 +11243,14 @@ mod tests {
         let request = |offset: u64, ceiling, base64| OutputPageRequest {
             node: None,
             stream: Some(JobOutputStream::Stdout),
-            offset: offset.try_into().unwrap(),
+            position: OutputPosition::Absolute(offset),
             requested_bytes: raw(data.len()),
             response_ceiling: serialized(ceiling),
-            base64,
+            encoding: if base64 {
+                JobReadEncoding::Base64
+            } else {
+                JobReadEncoding::Text
+            },
         };
         assert!(
             manager
@@ -11730,49 +11264,30 @@ mod tests {
             "failed response preflight cannot mint delivered proof"
         );
 
-        for ceiling in 1..=1024 {
-            if let Ok(page) = manager.output_node_page(&job.id, request(0, ceiling, false)) {
-                let decorated = aw_mcp_protocol::decorate_and_fit_complete_result(
-                    crate::mcp::shared_receipt_profile(),
-                    OperationId::JobsRead,
-                    CallToolResult::success(vec![ContentBlock::text(page.clone())]),
-                    Some(1_794_737_000),
-                    serialized(ceiling),
-                )
-                .unwrap_or_else(|error| {
-                    panic!("D5 page fit at ceiling {ceiling} but D6 decoration failed: {error}")
-                });
-                assert_eq!(
-                    decorated.content[0].as_text().unwrap().text,
-                    page,
-                    "D5 must not credit text that D6 later changes at ceiling {ceiling}"
-                );
-            }
-        }
-
-        let rendered = manager
-            .output_node_page(&job.id, request(0, 1024, false))
+        let project = |ceiling| {
+            manager
+                .output_node_page_wait(&job.id, request(0, ceiling, false), 0)
+                .now_or_never()
+                .unwrap()
+        };
+        let minimum = (1..=1024)
+            .find(|ceiling| project(*ceiling).is_ok())
             .unwrap();
-        assert!(serialized_tool_result_len(&rendered).unwrap() <= 1024);
-        let decorated = aw_mcp_protocol::decorate_and_fit_complete_result(
-            crate::mcp::shared_receipt_profile(),
-            OperationId::JobsRead,
-            CallToolResult::success(vec![ContentBlock::text(rendered.clone())]),
-            Some(1_794_737_000),
-            serialized(1024),
-        )
-        .unwrap();
-        assert!(
-            aw_mcp_protocol::serialized_result_len(&decorated).unwrap() <= 1024,
-            "D5 response reserve must leave room for the D6 receipt envelope"
-        );
+        let tight = project(minimum).unwrap();
         assert_eq!(
-            decorated.content[0].as_text().unwrap().text,
-            rendered,
-            "D6 decoration must not truncate a jobs_read page after delivery credit is recorded"
+            aw_mcp_protocol::serialized_result_len(&tight).unwrap(),
+            minimum
         );
+        let ts = crate::mcp::stored_receipt_ts(&tight).unwrap();
+        assert!(crate::mcp::has_visible_receipt_ts(&tight, ts));
+        let result = project(1024).unwrap();
+        assert!(aw_mcp_protocol::serialized_result_len(&result).unwrap() <= 1024);
         let page: serde_json::Value =
-            serde_json::from_str(&decorated.content[0].as_text().unwrap().text).unwrap();
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert!(
+            page["total_bytes"].is_null(),
+            "writer closure alone cannot prove pipe EOF"
+        );
         assert_eq!(page["offset"], 0);
         let through = page["next_offset"].as_u64().unwrap();
         assert!(through > 0 && through < data.len() as u64);
@@ -11868,10 +11383,10 @@ mod tests {
                 OutputPageRequest {
                     node: None,
                     stream: Some(JobOutputStream::Stdout),
-                    offset: 0,
+                    position: OutputPosition::Absolute(0),
                     requested_bytes: raw(8),
                     response_ceiling: serialized(4096),
-                    base64: false,
+                    encoding: JobReadEncoding::Text,
                 },
             )
             .unwrap();

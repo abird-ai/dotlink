@@ -513,6 +513,16 @@ fn stdio_jobs_read_one_byte_page_has_independent_response_envelope() {
     assert_eq!(zero["result"]["isError"], true, "{zero}");
     assert!(text_of(&zero).contains("within 1..="), "{zero}");
 
+    // Explicit null must not release unread output as a terminal Finish.
+    for offset in [Value::Null, json!(0)] {
+        let refused = probe.request(&call_request(
+            45,
+            "jobs_ack",
+            json!({"ref":node_ref,"view":"result","offset":offset}),
+        ));
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+    }
+
     let aggregate = probe.request(&call_request(
         44,
         "jobs_read",

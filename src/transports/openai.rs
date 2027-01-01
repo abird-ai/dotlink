@@ -837,7 +837,11 @@ struct TunnelResponse {
 
 fn serialize_tunnel_response(response: &TunnelResponse) -> Result<Bytes> {
     Ok(Bytes::from(
-        serde_json::to_vec(response).context("failed to serialize tunnel response")?,
+        aw_control::json::to_vec(
+            response,
+            crate::limits::OPENAI_TUNNEL_SERIALIZED_MESSAGE_BYTES,
+        )
+        .context("failed to serialize bounded tunnel response")?,
     ))
 }
 
@@ -1870,12 +1874,6 @@ impl RequestReplayLedger {
         terminal: ReplayTerminal,
     ) -> Result<()> {
         let body = serialize_tunnel_response(&terminal.response)?;
-        if body.len() > REQUEST_REPLAY_RESERVATION_BYTES {
-            bail!(
-                "terminal tunnel response exceeded the {} byte replay reservation",
-                REQUEST_REPLAY_RESERVATION_BYTES
-            );
-        }
         let terminal = CachedReplayTerminal {
             body,
             finalize_job_delivery: terminal.finalize_job_delivery,

@@ -622,7 +622,7 @@ async fn execute_shell(
     let terminal = (!completion.process_not_started)
         .then(|| crate::jobs::shared_process_terminal(&completion));
     let (compact, status) = match terminal {
-        Some(terminal) => (terminal.compact_result(), terminal.status()),
+        Some(terminal) => (terminal.compact_result(), terminal.shell_status()),
         None => (
             format!("{} process=not_started", completion.status.as_str()),
             Status {
@@ -649,12 +649,15 @@ async fn execute_shell(
     job.with_shared_transition(|shared| match shared.node_state(&id, coordinate) {
         Ok(NodeState::Running { sequence }) => match terminal {
             Some(terminal) => shared
-                .settle_process(
+                .settle_process_with_status(
                     &id,
-                    coordinate,
-                    NodeState::Running { sequence },
-                    terminal,
-                    next_sequence(shared, &id)?,
+                    aw_tools::filesystem::job_manager::ProcessSettlement {
+                        coordinate,
+                        expected: NodeState::Running { sequence },
+                        terminal,
+                        status,
+                        sequence: next_sequence(shared, &id)?,
+                    },
                     |_, _| Ok::<_, JournalError>(()),
                 )
                 .map(|_| ())
@@ -1471,12 +1474,16 @@ mod tests {
         let aggregate: serde_json::Value = serde_json::from_str(
             &machine
                 .jobs
-                .standalone_graph_result_page(
+                .output_node_page(
                     &started.id,
-                    0,
-                    raw(64 * 1024),
-                    serialized(64 * 1024),
-                    false,
+                    crate::jobs::OutputPageRequest {
+                        node: None,
+                        stream: None,
+                        position: aw_tools::filesystem::job_manager::OutputPosition::Absolute(0),
+                        requested_bytes: raw(64 * 1024),
+                        response_ceiling: serialized(64 * 1024),
+                        encoding: aw_tools::filesystem::job_manager::JobReadEncoding::Text,
+                    },
                 )
                 .unwrap(),
         )
@@ -1523,10 +1530,10 @@ mod tests {
                     crate::jobs::OutputPageRequest {
                         node: Some(2),
                         stream: Some(crate::jobs::JobOutputStream::Result),
-                        offset: 0,
+                        position: aw_tools::filesystem::job_manager::OutputPosition::Absolute(0),
                         requested_bytes: raw(1),
                         response_ceiling: serialized(64 * 1024),
-                        base64: false,
+                        encoding: aw_tools::filesystem::job_manager::JobReadEncoding::Text,
                     },
                 )
                 .unwrap(),

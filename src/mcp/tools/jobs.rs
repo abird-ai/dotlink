@@ -3,14 +3,15 @@
 //! Process/Graph execution, retention, replay, output ownership and ACK remain in
 //! `crate::jobs`. This module is only the flat model-facing projection.
 
+use aw_control::job_contracts::{FiniteJobs, JobInput, JobMethod, JobParams, JobView};
+use aw_tools::filesystem::job_manager::FiniteJobRead;
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, Tool},
-    schemars,
     service::{RequestContext, RoleServer},
     tool, tool_router,
 };
-use serde::Deserialize;
+use serde_json::{Value, json};
 
 use aw_tools::{
     budget::SerializedResultBytes,
@@ -19,9 +20,11 @@ use aw_tools::{
 };
 
 use super::{LocalMachine, graph, ok_text, tool_error};
+#[cfg(test)]
+use crate::jobs::DOTLINK_JOB_PROFILE;
 use crate::jobs::{
-    DOTLINK_JOB_PROFILE, JobHandoff, JobOutputStream, JobWait, ProcessInput, RemoteStartDecision,
-    RemoteStartGuard, RemoteStartReceipt,
+    JobHandoff, JobOutputStream, JobWait, ProcessInput, RemoteStartDecision, RemoteStartGuard,
+    RemoteStartReceipt,
 };
 
 /// Host-verified transport response windows may only narrow a caller's wait.
@@ -85,8 +88,8 @@ pub(super) fn result_fits(
 ) -> bool {
     budget.is_none_or(|limit| {
         machine
-            .exact_decorated_result_len(operation, result.clone())
-            .is_ok_and(|size| size <= limit)
+            .project_exact(operation, result.clone(), limit)
+            .is_ok_and(|projection| projection.is_some())
     })
 }
 
@@ -206,54 +209,41 @@ fn bounded_control_replay(
     error
 }
 
-/// A completed stdin write must never become an ambiguously truncated
-/// success. The minimal receipt deliberately avoids claiming a new revision.
+/// Only a size miss can replace a confirmed write with its minimal receipt.
+/// Replay has no prepared fallback and must preserve the cached timestamp.
 fn bounded_send_result(
     machine: &LocalMachine,
     reference: &JobRef,
     original: CallToolResult,
-    budget: Option<usize>,
+    limit: usize,
+    prepared: Option<CallToolResult>,
 ) -> CallToolResult {
-    if result_fits(machine, aw_tools::OperationId::JobsSend, &original, budget) {
+    if original.is_error.unwrap_or(false) {
         return original;
     }
-    let meta = original.meta;
-    let mut compact = ok_text(format!("{reference} sent"));
-    compact.meta = meta.clone();
-    if result_fits(machine, aw_tools::OperationId::JobsSend, &compact, budget) {
-        compact
-    } else {
-        let mut error = tool_error(format!(
-            "{reference} stdin was already accepted, but its receipt exceeds the response budget; inspect with jobs_get, do not resend"
-        ));
-        error.meta = meta;
-        error
-    }
-}
-
-fn bounded_send_replay(
-    machine: &LocalMachine,
-    reference: &JobRef,
-    cached: CallToolResult,
-    budget: Option<usize>,
-) -> CallToolResult {
-    if cached.is_error.unwrap_or(false) {
-        return cached;
-    }
-    if result_fits(machine, aw_tools::OperationId::JobsSend, &cached, budget) {
-        return cached;
-    }
-    let mut compact = ok_text(format!("{reference} sent"));
-    compact.meta = cached.meta.clone();
-    if result_fits(machine, aw_tools::OperationId::JobsSend, &compact, budget) {
-        compact
-    } else {
-        let mut error = tool_error(format!(
-            "{reference} stdin was already accepted, but its replay receipt exceeds the response budget; inspect with jobs_get, do not resend"
-        ));
-        error.meta = cached.meta;
-        error
-    }
+    let meta = original.meta.clone();
+    let project = |result| machine.project_exact(aw_tools::OperationId::JobsSend, result, limit);
+    let projected = match project(original) {
+        Ok(None) => {
+            if let Some(minimal) = prepared {
+                return minimal;
+            }
+            let mut compact = ok_text(format!("{reference} sent"));
+            compact.meta = meta.clone();
+            project(compact)
+        }
+        other => other,
+    };
+    let reason = match projected {
+        Ok(Some(receipt)) => return receipt,
+        Ok(None) => "exceeds the response budget",
+        Err(_) => "could not be projected",
+    };
+    let mut error = tool_error(format!(
+        "{reference} stdin was already accepted, but its receipt {reason}; inspect with jobs_get, do not resend"
+    ));
+    error.meta = meta;
+    error
 }
 
 fn complete_remote_start_result(
@@ -308,43 +298,85 @@ pub(crate) fn canonicalize_graph_router(
     }
 }
 
+fn finite(max_output_bytes: usize) -> FiniteJobs {
+    crate::jobs::dotlink_job_profile(max_output_bytes)
+        .finite()
+        .expect("validated Dotlink Job profile")
+        .with_node_input()
+}
+
 pub(crate) fn with_job_limits(tool: &mut Tool, max_output_bytes: usize) {
-    let name = tool.name.as_ref();
-    if name != "jobs_read" {
-        return;
-    }
-    let profile = crate::jobs::dotlink_job_profile(max_output_bytes);
-    let mut schema = (*tool.input_schema).clone();
-    let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
+    let method = match tool.name.as_ref() {
+        "jobs_list" => JobMethod::List,
+        "jobs_get" => JobMethod::Get,
+        "jobs_read" => JobMethod::Read,
+        "jobs_ack" => JobMethod::Ack,
+        "jobs_send" => JobMethod::Send,
+        "jobs_cancel" => JobMethod::Cancel,
+        _ => return,
     };
-    if name == "jobs_read"
-        && let Some(property) = properties
-            .get_mut("limit")
-            .and_then(serde_json::Value::as_object_mut)
-    {
-        property.insert(
-            "description".to_owned(),
-            serde_json::Value::String(format!(
-                "Maximum retained raw bytes for this page. Defaults to {} bytes, may be as small as 1 byte and is capped at {}.",
-                profile.read_page_default_bytes,
-                profile.read_page_max_bytes
-            )),
-        );
-        property.insert("minimum".to_owned(), serde_json::Value::from(1));
-        property.insert(
-            "maximum".to_owned(),
-            serde_json::Value::from(profile.read_page_max_bytes),
-        );
-        property.insert(
-            "default".to_owned(),
-            serde_json::Value::from(profile.read_page_default_bytes),
-        );
+    let mut schema = finite(max_output_bytes)
+        .schema(method)
+        .expect("finite Job schema");
+    let props = &mut schema["properties"];
+    match method {
+        JobMethod::Read => {
+            let profile = crate::jobs::dotlink_job_profile(max_output_bytes);
+            props["limit"]["default"] = json!(profile.read_page_default_bytes);
+            props["limit"]["description"] = json!("Maximum retained raw bytes for this page.");
+            props["offset"]["minimum"] = json!(i64::MIN);
+            props["offset"]["maximum"] = json!(i64::MAX);
+            props["encoding"] = json!({"type":"string","enum":["text","base64"],"default":"text"});
+        }
+        JobMethod::Send => props["mode"] = json!({"type":"string","enum":["auto"]}),
+        _ => {}
     }
+    let Value::Object(schema) = schema else {
+        unreachable!("finite Job schema is an object")
+    };
     tool.input_schema = std::sync::Arc::new(schema);
+}
+
+// Normalize only the handler's copy, after Remote Start bound the original arguments.
+fn parse_job(
+    max_output_bytes: usize,
+    method: JobMethod,
+    args: &mut Value,
+) -> Result<JobParams<'_>, String> {
+    if method == JobMethod::Send
+        && let Some(mode) = args.as_object_mut().and_then(|args| args.remove("mode"))
+        && mode != "auto"
+    {
+        return Err("standalone Process jobs_send supports only mode=auto".into());
+    }
+    if method == JobMethod::Read {
+        if args.get("encoding").is_some_and(Value::is_null) {
+            return Err("jobs_read encoding must be text or base64".into());
+        }
+        if args
+            .get("offset")
+            .is_some_and(|v| !v.is_null() && !v.is_i64())
+        {
+            return Err("jobs_read offset must be a signed byte integer".into());
+        }
+    }
+    finite(max_output_bytes)
+        .parse(method, args)
+        .map_err(|error| {
+            let profile = crate::jobs::dotlink_job_profile(max_output_bytes);
+            if method == JobMethod::Read
+                && args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|limit| !(1..=profile.read_page_max_bytes as u64).contains(&limit))
+            {
+                return format!(
+                    "jobs_read limit must be within 1..={}",
+                    profile.read_page_max_bytes
+                );
+            }
+            error.to_string()
+        })
 }
 
 fn parse_ref(reference: &str) -> Result<JobRef, String> {
@@ -359,134 +391,6 @@ fn job_ref_parts(reference: &JobRef) -> Result<(&str, Option<usize>), String> {
         })
         .transpose()?;
     Ok((reference.job().as_str(), node))
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum ReadView {
-    Result,
-    Stdout,
-    Stderr,
-}
-
-impl From<ReadView> for JobOutputStream {
-    fn from(value: ReadView) -> Self {
-        match value {
-            ReadView::Result => Self::Result,
-            ReadView::Stdout => Self::Stdout,
-            ReadView::Stderr => Self::Stderr,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum OutputEncoding {
-    #[default]
-    Text,
-    Base64,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct JobsListArgs {
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct JobsGetArgs {
-    #[serde(rename = "ref")]
-    reference: String,
-    #[serde(default)]
-    rev: Option<u64>,
-    #[serde(default)]
-    wait_ms: Option<u64>,
-    #[serde(default)]
-    tail: Option<usize>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct JobsReadArgs {
-    #[serde(rename = "ref")]
-    reference: String,
-    #[serde(default)]
-    view: Option<ReadView>,
-    #[serde(default)]
-    offset: Option<i64>,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    encoding: OutputEncoding,
-    #[serde(default)]
-    wait_ms: Option<u64>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct JobsAckArgs {
-    #[serde(rename = "ref")]
-    reference: String,
-    #[serde(default)]
-    view: Option<ReadView>,
-    #[serde(default)]
-    offset: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum SendMode {
-    #[default]
-    Auto,
-    Queue,
-    Steer,
-    Interrupt,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SendInput {
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    eof: Option<bool>,
-}
-
-impl SendInput {
-    fn into_process(self) -> Result<ProcessInput, String> {
-        match (self.text, self.eof) {
-            (Some(text), None) if text.len() <= 64 * 1024 => {
-                Ok(ProcessInput::Text(text.into_bytes()))
-            }
-            (None, Some(true)) => Ok(ProcessInput::Eof),
-            _ => Err("jobs_send input must be exactly {text:string} or {eof:true}".into()),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct JobsSendArgs {
-    #[serde(rename = "ref")]
-    reference: String,
-    #[serde(default)]
-    rev: Option<u64>,
-    #[serde(default)]
-    mode: SendMode,
-    input: SendInput,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct JobsCancelArgs {
-    #[serde(rename = "ref")]
-    reference: String,
-    #[serde(default)]
-    rev: Option<u64>,
 }
 
 #[tool_router(router = "jobs_router", vis = "pub(crate)")]
@@ -706,30 +610,29 @@ impl LocalMachine {
     )]
     async fn jobs_list(
         &self,
-        Parameters(args): Parameters<JobsListArgs>,
+        Parameters(args): Parameters<rmcp::model::JsonObject>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let limit = args.limit.unwrap_or(20);
-        if !(1..=DOTLINK_JOB_PROFILE.list_page_max).contains(&limit) {
-            return tool_error(format!(
-                "jobs_list limit must be within 1..={}",
-                DOTLINK_JOB_PROFILE.list_page_max
-            ));
-        }
+        let mut args = Value::Object(args);
+        let (cursor, limit) =
+            match parse_job(self.config.max_output_bytes, JobMethod::List, &mut args) {
+                Ok(JobParams::List { cursor, limit, .. }) => (cursor, limit),
+                Ok(_) => unreachable!("matching Job method"),
+                Err(error) => return tool_error(error),
+            };
+        let limit = limit.unwrap_or(20);
         let ceiling = self
             .request_result_budget(&context)
             .unwrap_or(self.config.max_output_bytes)
             .min(self.config.max_output_bytes);
-        match self
-            .jobs
-            .standalone_list_fitted(args.cursor.as_deref(), limit, |page| {
-                result_fits(
-                    self,
-                    aw_tools::OperationId::JobsList,
-                    &ok_text(page.to_owned()),
-                    Some(ceiling),
-                )
-            }) {
+        match self.jobs.standalone_list_fitted(cursor, limit, |page| {
+            result_fits(
+                self,
+                aw_tools::OperationId::JobsList,
+                &ok_text(page.to_owned()),
+                Some(ceiling),
+            )
+        }) {
             Ok(page) => ok_text(page),
             Err(error) => tool_error(error),
         }
@@ -747,10 +650,23 @@ impl LocalMachine {
     )]
     async fn jobs_get(
         &self,
-        Parameters(args): Parameters<JobsGetArgs>,
+        Parameters(args): Parameters<rmcp::model::JsonObject>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let reference = match parse_ref(&args.reference) {
+        let mut args = Value::Object(args);
+        let (reference, rev, wait_ms, tail) =
+            match parse_job(self.config.max_output_bytes, JobMethod::Get, &mut args) {
+                Ok(JobParams::Get {
+                    reference,
+                    rev,
+                    wait_ms,
+                    tail,
+                    ..
+                }) => (reference, rev, wait_ms, tail),
+                Ok(_) => unreachable!("matching Job method"),
+                Err(error) => return tool_error(error),
+            };
+        let reference = match parse_ref(reference) {
             Ok(reference) => reference,
             Err(error) => return tool_error(error),
         };
@@ -758,33 +674,17 @@ impl LocalMachine {
             Ok(parts) => parts,
             Err(error) => return tool_error(error),
         };
-        let wait_ms = args.wait_ms.unwrap_or(0);
-        if wait_ms > DOTLINK_JOB_PROFILE.get_wait_max_ms {
-            return tool_error(format!(
-                "jobs_get wait_ms exceeds {}",
-                DOTLINK_JOB_PROFILE.get_wait_max_ms
-            ));
-        }
-        if args
-            .tail
-            .is_some_and(|tail| tail > DOTLINK_JOB_PROFILE.get_tail_max)
-        {
-            return tool_error(format!(
-                "jobs_get tail exceeds {} combined bytes",
-                DOTLINK_JOB_PROFILE.get_tail_max
-            ));
-        }
         let wait_ms = bounded_wait_ms(wait_ms, self.request_sync_budget_millis(&context));
         let result_budget = self
             .request_result_budget(&context)
             .unwrap_or(self.config.max_output_bytes)
             .min(self.config.max_output_bytes);
-        match self.jobs.standalone_get(id, node, args.rev, wait_ms).await {
+        match self.jobs.standalone_get(id, node, rev, wait_ms).await {
             Ok(status) => {
                 match self.jobs.standalone_process_tail_fitted(
                     id,
                     node,
-                    args.tail,
+                    tail,
                     status,
                     |candidate| {
                         result_fits(
@@ -815,15 +715,18 @@ impl LocalMachine {
     )]
     async fn jobs_read(
         &self,
-        Parameters(args): Parameters<JobsReadArgs>,
+        Parameters(args): Parameters<rmcp::model::JsonObject>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let offset = args.offset.unwrap_or(0);
-        // Reject invalid intent before a transport deadline can reduce the wait.
-        if let Err(error) = crate::jobs::validate_read_wait(offset, args.wait_ms.unwrap_or(0)) {
-            return tool_error(error);
-        }
-        let reference = match parse_ref(&args.reference) {
+        let mut args = Value::Object(args);
+        let read = match parse_job(self.config.max_output_bytes, JobMethod::Read, &mut args)
+            .and_then(|params| {
+                FiniteJobRead::try_from(params).map_err(|_| "invalid finite read".into())
+            }) {
+            Ok(read) => read,
+            Err(error) => return tool_error(error),
+        };
+        let reference = match parse_ref(read.reference) {
             Ok(reference) => reference,
             Err(error) => return tool_error(error),
         };
@@ -832,7 +735,7 @@ impl LocalMachine {
             Err(error) => return tool_error(error),
         };
         let profile = crate::jobs::dotlink_job_profile(self.config.max_output_bytes);
-        let raw_page = match profile.resolve_read_page(args.limit) {
+        let raw_page = match profile.resolve_read_page(read.limit) {
             Ok(raw_page) => raw_page,
             Err(_) => {
                 return tool_error(format!(
@@ -853,59 +756,19 @@ impl LocalMachine {
             Some(response_ceiling) => response_ceiling,
             None => return tool_error("jobs_read response budget must be at least 1 byte"),
         };
-        let base64 = matches!(args.encoding, OutputEncoding::Base64);
-        let wait_ms = bounded_wait_ms(
-            args.wait_ms.unwrap_or(0),
-            self.request_sync_budget_millis(&context),
-        );
-        let is_graph = match self.jobs.standalone_is_graph(id) {
-            Ok(value) => value,
-            Err(error) => return tool_error(error),
+        let wait_ms = bounded_wait_ms(read.wait_ms, self.request_sync_budget_millis(&context));
+        let request = crate::jobs::OutputPageRequest {
+            node,
+            stream: read.view,
+            position: read.position,
+            requested_bytes: raw_page,
+            response_ceiling,
+            encoding: read.encoding,
         };
-        if is_graph && node.is_none() {
-            if args
-                .view
-                .is_some_and(|view| !matches!(view, ReadView::Result))
-            {
-                return tool_error(
-                    "Graph root exposes only result; use j:<handle>/n:<coordinate> for node streams",
-                );
-            }
-            return match self
-                .jobs
-                .standalone_graph_result_page_wait(
-                    id,
-                    offset,
-                    raw_page,
-                    response_ceiling,
-                    base64,
-                    wait_ms,
-                )
-                .await
-            {
-                Ok(page) => ok_text(page),
-                Err(error) => tool_error(error),
-            };
-        }
-        match self
-            .jobs
-            .output_node_page_wait(
-                id,
-                crate::jobs::OutputPageRequest {
-                    node,
-                    stream: args.view.map(Into::into),
-                    offset,
-                    requested_bytes: raw_page,
-                    response_ceiling,
-                    base64,
-                },
-                wait_ms,
-            )
+        self.jobs
+            .output_node_page_wait(id, request, wait_ms)
             .await
-        {
-            Ok(page) => ok_text(page),
-            Err(error) => tool_error(error),
-        }
+            .unwrap_or_else(tool_error)
     }
 
     #[tool(
@@ -920,7 +783,7 @@ impl LocalMachine {
     )]
     async fn jobs_ack(
         &self,
-        Parameters(args): Parameters<JobsAckArgs>,
+        Parameters(args): Parameters<rmcp::model::JsonObject>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let result_budget = Some(
@@ -928,7 +791,19 @@ impl LocalMachine {
                 .unwrap_or(self.config.max_output_bytes)
                 .min(self.config.max_output_bytes),
         );
-        let reference = match parse_ref(&args.reference) {
+        let mut args = Value::Object(args);
+        let (reference, view, offset) =
+            match parse_job(self.config.max_output_bytes, JobMethod::Ack, &mut args) {
+                Ok(JobParams::Ack {
+                    reference,
+                    view,
+                    offset,
+                    ..
+                }) => (reference, view, offset),
+                Ok(_) => unreachable!("matching Job method"),
+                Err(error) => return tool_error(error),
+            };
+        let reference = match parse_ref(reference) {
             Ok(reference) => reference,
             Err(error) => return tool_error(error),
         };
@@ -936,7 +811,14 @@ impl LocalMachine {
             Ok(parts) => parts,
             Err(error) => return tool_error(error),
         };
-        let mode = args.offset.map(AckMode::Through).unwrap_or(AckMode::Finish);
+        let stream = match view {
+            Some(JobView::Stdout) => Some(JobOutputStream::Stdout),
+            Some(JobView::Stderr) => Some(JobOutputStream::Stderr),
+            Some(JobView::Result) => Some(JobOutputStream::Result),
+            Some(_) => return tool_error("invalid finite Job stream"),
+            None => None,
+        };
+        let mode = offset.map(AckMode::Through).unwrap_or(AckMode::Finish);
         let remote_start = context
             .extensions
             .get::<crate::remote_start::ValidatedRemoteStart>()
@@ -987,14 +869,9 @@ impl LocalMachine {
         } else {
             None
         };
-        let applied = match args.offset {
-            Some(offset) => {
-                self.jobs
-                    .acknowledge_node_output(id, node, args.view.map(Into::into), offset)
-            }
-            None => self
-                .jobs
-                .finish_node_output(id, node, args.view.map(Into::into)),
+        let applied = match offset {
+            Some(offset) => self.jobs.acknowledge_node_output(id, node, stream, offset),
+            None => self.jobs.finish_node_output(id, node, stream),
         };
         match applied {
             Ok(ack) => {
@@ -1064,14 +941,13 @@ impl LocalMachine {
     )]
     async fn jobs_send(
         &self,
-        Parameters(args): Parameters<JobsSendArgs>,
+        Parameters(args): Parameters<rmcp::model::JsonObject>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let result_budget = Some(
-            self.request_result_budget(&context)
-                .unwrap_or(self.config.max_output_bytes)
-                .min(self.config.max_output_bytes),
-        );
+        let result_budget = self
+            .request_result_budget(&context)
+            .unwrap_or(self.config.max_output_bytes)
+            .min(self.config.max_output_bytes);
         self.jobs_send_impl(
             args,
             context
@@ -1085,14 +961,23 @@ impl LocalMachine {
 
     async fn jobs_send_impl(
         &self,
-        args: JobsSendArgs,
+        args: rmcp::model::JsonObject,
         remote_start: Option<crate::remote_start::ValidatedRemoteStart>,
-        result_budget: Option<usize>,
+        result_budget: usize,
     ) -> CallToolResult {
-        if !matches!(args.mode, SendMode::Auto) {
-            return tool_error("standalone Process jobs_send supports only mode=auto");
-        }
-        let reference = match parse_ref(&args.reference) {
+        let mut args = Value::Object(args);
+        let (reference, rev, input) =
+            match parse_job(self.config.max_output_bytes, JobMethod::Send, &mut args) {
+                Ok(JobParams::Send {
+                    reference,
+                    rev,
+                    input,
+                    ..
+                }) => (reference, rev, input),
+                Ok(_) => unreachable!("matching Job method"),
+                Err(error) => return tool_error(error),
+            };
+        let reference = match parse_ref(reference) {
             Ok(reference) => reference,
             Err(error) => return tool_error(error),
         };
@@ -1100,9 +985,9 @@ impl LocalMachine {
             Ok(parts) => parts,
             Err(error) => return tool_error(error),
         };
-        let input = match args.input.into_process() {
-            Ok(input) => input,
-            Err(error) => return tool_error(error),
+        let input = match input {
+            JobInput::Text(text) => ProcessInput::Text(text.as_bytes().to_owned()),
+            JobInput::Eof => ProcessInput::Eof,
         };
         let guard = if let Some(start) = remote_start.as_ref() {
             match self.jobs.claim_remote_start(start) {
@@ -1123,7 +1008,7 @@ impl LocalMachine {
                     ) {
                         return crate::remote_start::withheld_replay_result();
                     }
-                    return bounded_send_replay(self, &reference, result, result_budget);
+                    return bounded_send_result(self, &reference, result, result_budget, None);
                 }
                 Ok(RemoteStartDecision::Existing(RemoteStartReceipt::Mcp(_))) => {
                     return tool_error(
@@ -1146,40 +1031,45 @@ impl LocalMachine {
         };
         // Do not send irreversible stdin unless a complete confirmation can
         // fit. An existing replay was inspected above, before this preflight.
-        let minimal = ok_text(format!("{reference} sent"));
-        let minimal_size =
-            match self.exact_decorated_result_len(aw_tools::OperationId::JobsSend, minimal) {
-                Ok(size) => size,
-                Err(error) => {
-                    if let Some(guard) = guard {
-                        guard.release_before_effect();
-                    }
-                    return tool_error(format!(
-                        "jobs_send receipt preflight failed before stdin delivery: {error}"
-                    ));
+        let minimal = match self.project_exact(
+            aw_tools::OperationId::JobsSend,
+            ok_text(format!("{reference} sent")),
+            result_budget,
+        ) {
+            Ok(Some(receipt)) => receipt,
+            refusal => {
+                if let Some(guard) = guard {
+                    guard.release_before_effect();
                 }
-            };
-        if result_budget.is_some_and(|limit| minimal_size > limit) {
-            if let Some(guard) = guard {
-                guard.release_before_effect();
+                return match refusal {
+                    Err(error) => tool_error(format!(
+                        "jobs_send receipt preflight failed; stdin was not sent: {error}"
+                    )),
+                    _ => tool_error(
+                        "jobs_send response budget cannot fit a complete receipt; stdin was not sent",
+                    ),
+                };
             }
-            return tool_error(
-                "jobs_send response budget cannot fit a complete receipt; stdin was not sent",
-            );
-        }
-        match self
-            .send_process_input_checked(id, node, args.rev, input)
-            .await
-        {
+        };
+        match self.send_process_input_checked(id, node, rev, input).await {
             Ok(revision) => {
-                let canonical = ok_text(format!("{reference} rev={revision} ok"));
+                let mut canonical = ok_text(format!("{reference} rev={revision} ok"));
+                canonical.meta = minimal.meta.clone();
                 complete_remote_start_result(
                     self,
                     aw_tools::OperationId::JobsSend,
                     guard,
                     &reference,
                     canonical,
-                    |canonical| bounded_send_result(self, &reference, canonical, result_budget),
+                    |canonical| {
+                        bounded_send_result(
+                            self,
+                            &reference,
+                            canonical,
+                            result_budget,
+                            Some(minimal),
+                        )
+                    },
                 )
             }
             Err(error) => {
@@ -1198,21 +1088,22 @@ impl LocalMachine {
 
     async fn jobs_cancel_impl(
         &self,
-        args: JobsCancelArgs,
+        args: rmcp::model::JsonObject,
         remote_start: Option<crate::remote_start::ValidatedRemoteStart>,
         result_budget: Option<usize>,
     ) -> CallToolResult {
-        let reference = match parse_ref(&args.reference) {
+        let mut args = Value::Object(args);
+        let (reference, rev) =
+            match parse_job(self.config.max_output_bytes, JobMethod::Cancel, &mut args) {
+                Ok(JobParams::Cancel { reference, rev, .. }) => (reference, rev),
+                Ok(_) => unreachable!("matching Job method"),
+                Err(error) => return tool_error(error),
+            };
+        let reference = match parse_ref(reference) {
             Ok(reference) => reference,
             Err(error) => return tool_error(error),
         };
-        let (id, node) = match job_ref_parts(&reference) {
-            Ok(parts) => parts,
-            Err(error) => return tool_error(error),
-        };
-        if node.is_some() {
-            return tool_error("standalone jobs_cancel targets a Job root, not a Graph node");
-        }
+        let id = reference.job().as_str();
         let guard = if let Some(start) = remote_start.as_ref() {
             match self.jobs.claim_remote_start(start) {
                 Ok(RemoteStartDecision::Existing(RemoteStartReceipt::JobMcp {
@@ -1263,7 +1154,7 @@ impl LocalMachine {
         // first cancellation may itself advance the Job revision, so an exact
         // duplicate remote Start must return the original receipt rather than
         // being reinterpreted as a fresh stale-revision request.
-        match self.jobs.standalone_cancel_checked(id, args.rev) {
+        match self.jobs.standalone_cancel_checked(id, rev) {
             Ok((changed, revision)) => {
                 let receipt = match render_plain(
                     Receipt::Cancel {
@@ -1331,7 +1222,7 @@ impl LocalMachine {
     )]
     async fn jobs_cancel(
         &self,
-        Parameters(args): Parameters<JobsCancelArgs>,
+        Parameters(args): Parameters<rmcp::model::JsonObject>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let remote_start = context
@@ -1656,10 +1547,10 @@ mod tests {
                 crate::jobs::OutputPageRequest {
                     node: Some(2),
                     stream: Some(crate::jobs::JobOutputStream::Result),
-                    offset: 0,
+                    position: aw_tools::filesystem::job_manager::OutputPosition::Absolute(0),
                     requested_bytes: raw(64),
                     response_ceiling: serialized(4096),
-                    base64: false,
+                    encoding: aw_tools::filesystem::job_manager::JobReadEncoding::Text,
                 },
                 1200,
             ),
@@ -1686,10 +1577,14 @@ mod tests {
         let request = |offset: i64| crate::jobs::OutputPageRequest {
             node: None,
             stream: Some(crate::jobs::JobOutputStream::Stdout),
-            offset,
+            position: if offset < 0 {
+                aw_tools::filesystem::job_manager::OutputPosition::Tail(offset.unsigned_abs())
+            } else {
+                aw_tools::filesystem::job_manager::OutputPosition::Absolute(offset as u64)
+            },
             requested_bytes: raw(128),
             response_ceiling: serialized(4096),
-            base64: false,
+            encoding: aw_tools::filesystem::job_manager::JobReadEncoding::Text,
         };
 
         let first_manager = manager.clone();
@@ -1708,7 +1603,8 @@ mod tests {
             .await
             .expect("jobs_read woke for first retained bytes")
             .unwrap();
-        let first: serde_json::Value = serde_json::from_str(&page).unwrap();
+        let first: serde_json::Value =
+            serde_json::from_str(&page.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(first["data"], "first", "{first}");
         assert_eq!(first["next_offset"], 5);
         assert_eq!(first["complete"], false, "first bytes precede writer EOF");
@@ -1718,7 +1614,8 @@ mod tests {
             .output_node_page_wait(&job.id, tail, 0)
             .await
             .unwrap();
-        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        let page: serde_json::Value =
+            serde_json::from_str(&page.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(page["data"], "st");
         assert_eq!(page["offset"], 3);
         assert_eq!(page["complete"], false);
@@ -1729,7 +1626,8 @@ mod tests {
             .output_node_page_wait(&job.id, request(5), 35)
             .await
             .unwrap();
-        let short: serde_json::Value = serde_json::from_str(&short).unwrap();
+        let short: serde_json::Value =
+            serde_json::from_str(&short.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(short["data"], "", "{short}");
         assert_eq!(short["next_offset"], 5);
         assert_eq!(short["complete"], false);
@@ -1750,7 +1648,8 @@ mod tests {
             .await
             .expect("jobs_read woke for second retained bytes")
             .unwrap();
-        let second: serde_json::Value = serde_json::from_str(&page).unwrap();
+        let second: serde_json::Value =
+            serde_json::from_str(&page.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(second["data"], "second", "{second}");
         assert_eq!(second["next_offset"], 11);
 
@@ -1770,7 +1669,8 @@ mod tests {
             .await
             .expect("jobs_read woke for writer EOF")
             .unwrap();
-        let eof: serde_json::Value = serde_json::from_str(&eof).unwrap();
+        let eof: serde_json::Value =
+            serde_json::from_str(&eof.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(eof["data"], "", "{eof}");
         assert_eq!(eof["next_offset"], 11);
         assert_eq!(
@@ -2007,37 +1907,35 @@ mod tests {
             .unwrap();
         assert!(compact_size < full_size);
 
+        let replay = |result, limit| bounded_send_result(&machine, &reference, result, limit, None);
+        let rich = replay(full.clone(), full_size);
         assert_eq!(
-            bounded_send_result(&machine, &reference, full.clone(), Some(full_size)),
-            full
+            rich.content[0].as_text().unwrap().text,
+            format!("{name} rev={} ok", u64::MAX)
         );
-        let narrowed = bounded_send_result(&machine, &reference, full.clone(), Some(compact_size));
-        assert_eq!(narrowed, compact);
-        assert!(crate::mcp::serialized_json_len(&narrowed).unwrap() <= compact_size);
-        let too_small =
-            bounded_send_result(&machine, &reference, full.clone(), Some(compact_size - 1));
+        assert_eq!(crate::mcp::serialized_json_len(&rich), Some(full_size));
+        let narrowed = replay(full.clone(), compact_size);
+        assert_eq!(narrowed.content[0], compact.content[0]);
+        assert_eq!(crate::mcp::stored_receipt_ts(&narrowed), Some(88));
+        assert!(crate::mcp::has_visible_receipt_ts(&narrowed, 88));
+        assert_eq!(
+            crate::mcp::serialized_json_len(&narrowed),
+            Some(compact_size)
+        );
+        assert_eq!(
+            replay(compact, full_size),
+            narrowed,
+            "replay cannot invent a revision"
+        );
+        let too_small = replay(full, compact_size - 1);
         assert!(too_small.is_error.unwrap_or(false));
         assert_eq!(crate::mcp::stored_receipt_ts(&too_small), Some(88));
         let detail = &too_small.content[0].as_text().unwrap().text;
         assert!(detail.contains("already accepted") && detail.contains("do not resend"));
 
-        assert_eq!(
-            bounded_send_replay(&machine, &reference, full.clone(), Some(compact_size)),
-            compact,
-            "narrow replay may drop a revision but must preserve the exact send identity"
-        );
-        assert_eq!(
-            bounded_send_replay(&machine, &reference, compact.clone(), Some(full_size)),
-            compact,
-            "a replay cannot invent a revision omitted from the cached receipt"
-        );
-        assert_eq!(
-            full.content[0].as_text().unwrap().text,
-            format!("{name} rev={} ok", u64::MAX)
-        );
         let denied = tool_error("Process authority revoked; stdin outcome unknown");
         assert_eq!(
-            bounded_send_replay(&machine, &reference, denied.clone(), Some(1)),
+            replay(denied.clone(), 1),
             denied,
             "cached error can never become a success"
         );
@@ -2046,8 +1944,8 @@ mod tests {
             .exact_decorated_result_len(aw_tools::OperationId::JobsSend, opaque.clone())
             .unwrap();
         assert_eq!(
-            bounded_send_replay(&machine, &reference, opaque.clone(), Some(opaque_size)),
-            opaque,
+            replay(opaque.clone(), opaque_size).content[0],
+            opaque.content[0],
             "trusted replay identity is external to rendered prose"
         );
         let opaque_large = ok_text("cached-rendering-is-not-semantic-state ".repeat(64));
@@ -2055,8 +1953,8 @@ mod tests {
             .exact_decorated_result_len(aw_tools::OperationId::JobsSend, bare_compact.clone())
             .unwrap();
         assert_eq!(
-            bounded_send_replay(&machine, &reference, opaque_large, Some(bare_compact_size)),
-            bare_compact,
+            replay(opaque_large, bare_compact_size).content[0],
+            bare_compact.content[0],
             "a narrow replay projects the already-known typed Job ref without parsing cached text"
         );
     }
@@ -2105,14 +2003,14 @@ mod tests {
             "receipt metadata + visible timestamp must consume response envelope space"
         );
         let args = || {
-            serde_json::from_value::<JobsSendArgs>(serde_json::json!({
+            serde_json::from_value::<rmcp::model::JsonObject>(serde_json::json!({
                 "ref":reference, "input":{"text":"hello\n"}
             }))
             .unwrap()
         };
 
         let denied = machine
-            .jobs_send_impl(args(), None, Some(bare_minimal_size))
+            .jobs_send_impl(args(), None, bare_minimal_size)
             .await;
         assert!(denied.is_error.unwrap_or(false));
         assert!(
@@ -2127,16 +2025,17 @@ mod tests {
             !root.join("received.txt").exists(),
             "insufficient receipt budget must not send"
         );
-        let sent = machine
-            .jobs_send_impl(args(), None, Some(minimal_size))
-            .await;
-        assert_eq!(sent, minimal);
+        let sent = machine.jobs_send_impl(args(), None, minimal_size).await;
+        assert_eq!(sent.content[0], minimal.content[0]);
+        let ts = crate::mcp::stored_receipt_ts(&sent).unwrap();
+        assert!(crate::mcp::has_visible_receipt_ts(&sent, ts));
+        assert_eq!(crate::mcp::serialized_json_len(&sent), Some(minimal_size));
         machine.jobs.wait_until(&started.id, None).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("received.txt")).unwrap(),
             "hello"
         );
-        let resend = machine.jobs_send_impl(args(), None, None).await;
+        let resend = machine.jobs_send_impl(args(), None, usize::MAX).await;
         assert!(
             resend.is_error.unwrap_or(false),
             "settled Process cannot accept more input"
@@ -2423,10 +2322,10 @@ mod tests {
 
         let narrow_first = machine
             .jobs_cancel_impl(
-                JobsCancelArgs {
-                    reference: reference.clone(),
-                    rev: Some(initial_rev),
-                },
+                json!({"ref": reference, "rev": initial_rev})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 Some(start.clone()),
                 Some(1),
             )
@@ -2445,10 +2344,10 @@ mod tests {
 
         let replay = machine
             .jobs_cancel_impl(
-                JobsCancelArgs {
-                    reference,
-                    rev: Some(initial_rev),
-                },
+                json!({"ref": reference, "rev": initial_rev})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 Some(start.clone()),
                 None,
             )
@@ -2467,10 +2366,10 @@ mod tests {
             .unwrap();
         let narrow = machine
             .jobs_cancel_impl(
-                JobsCancelArgs {
-                    reference: format!("j:{}", job.id),
-                    rev: Some(initial_rev),
-                },
+                json!({"ref": reference, "rev": initial_rev})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 Some(start.clone()),
                 Some(exact - 1),
             )
@@ -2482,10 +2381,10 @@ mod tests {
         assert_eq!(crate::mcp::stored_receipt_ts(&narrow), Some(first_ts));
         let still_original = machine
             .jobs_cancel_impl(
-                JobsCancelArgs {
-                    reference: format!("j:{}", job.id),
-                    rev: Some(initial_rev),
-                },
+                json!({"ref": reference, "rev": initial_rev})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 Some(start),
                 None,
             )
@@ -2586,8 +2485,32 @@ mod tests {
     }
 
     #[test]
+    fn finite_jobs_keep_dotlink_ingress_constraints() {
+        let max = crate::limits::DEFAULT_TRANSFER_BYTES;
+        let args = json!({"ref":"j:x/n:2","mode":"auto","input":{"text":"hi"}});
+        assert!(matches!(
+            parse_job(max, JobMethod::Send, &mut args.clone()),
+            Ok(JobParams::Send {
+                input: JobInput::Text("hi"),
+                ..
+            })
+        ));
+        let mut unsupported = args;
+        unsupported["mode"] = json!("queue");
+        assert!(parse_job(max, JobMethod::Send, &mut unsupported).is_err());
+        for mut invalid in [
+            json!({"ref":"j:x","encoding":null}),
+            json!({"ref":"j:x","offset":u64::MAX}),
+            json!({"ref":"j:x","filter":null}),
+        ] {
+            assert!(parse_job(max, JobMethod::Read, &mut invalid).is_err());
+        }
+    }
+
+    #[test]
     fn jobs_ack_schema_makes_offset_optional_for_terminal_finish() {
         let ack = LocalMachine::all_tools().get("jobs_ack").cloned().unwrap();
+        assert_eq!(ack.input_schema["properties"]["offset"]["type"], "integer");
         let required = ack.input_schema["required"].as_array().unwrap();
         assert!(required.iter().any(|value| value == "ref"));
         assert!(

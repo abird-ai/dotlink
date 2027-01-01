@@ -4,11 +4,8 @@
 use aw_tools::{
     filesystem::{
         access::Action,
-        backend::{
-            ExplicitPathBackend, MutationAccess, MutationExtent, MutationPath, SecuredFilesystem,
-        },
         direct::{self, Body},
-        request::{self, PathAccess, RequestKind},
+        request::{self, MutationScope},
         schema::{SchemaCaps, Tool as CoreTool},
     },
     media::MediaKind,
@@ -28,7 +25,7 @@ use rmcp::{
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Result as AnyResult, anyhow};
 
@@ -51,13 +48,11 @@ pub(crate) fn is_native(name: &str) -> bool {
 }
 
 pub(crate) fn core_tool(name: &str) -> Option<CoreTool> {
-    CoreTool::ALL.into_iter().find(|tool| tool.name() == name)
+    CoreTool::from_name(name).filter(|_| is_native(name))
 }
 
 pub(crate) fn graph_core_tool(name: &str) -> Option<CoreTool> {
-    CoreTool::GRAPH_NATIVE
-        .into_iter()
-        .find(|tool| tool.name() == name)
+    core_tool(name).filter(|&tool| OperationId::Fs(tool).provider_graph_eligible())
 }
 
 pub(crate) fn caps(max_read: usize, max_write: usize) -> Result<SchemaCaps, &'static str> {
@@ -182,11 +177,12 @@ fn fallback_route(tool: Tool) -> ToolRoute<LocalMachine> {
 }
 
 pub(crate) fn canonicalize_router(router: &mut ToolRouter<LocalMachine>, toolset: &Toolset) {
-    let mut seen = BTreeSet::new();
-    for core in CoreTool::ALL {
+    for &core in toolset.tools() {
+        if !is_native(core.name()) {
+            continue;
+        }
         let projected = projected_tool(core, toolset);
         let name = core.name();
-        seen.insert(name);
         if let Some(route) = router.map.get_mut(name) {
             // Preserve no legacy input/output schema. Annotations are canonical
             // hints only; all authorization remains in dotlink policy/backend.
@@ -195,7 +191,6 @@ pub(crate) fn canonicalize_router(router: &mut ToolRouter<LocalMachine>, toolset
             router.add_route(fallback_route(projected));
         }
     }
-    debug_assert_eq!(seen.len(), NAMES.len());
 }
 
 fn transport_text_ceiling(result_budget: Option<usize>) -> Option<usize> {
@@ -324,7 +319,6 @@ fn direct_limits(
 
 #[derive(Clone)]
 pub(crate) struct PreparedNativeGraphNode {
-    pub(crate) tool: CoreTool,
     pub(crate) request: request::Request,
     pub(crate) backend: Arc<super::super::shared_fs::SharedBackend>,
     pub(crate) limits: direct::Limits,
@@ -353,7 +347,7 @@ impl PreparedNativeGraphNode {
     ) -> NativeGraphOutcome {
         match self.execute(cancellation) {
             Ok(output) => {
-                let status = direct::graph_status(self.tool, &output);
+                let status = output.status;
                 let text = direct::graph_text(&output).unwrap_or_else(|| {
                     "unknown native Graph result is not text-projectable".into()
                 });
@@ -466,7 +460,6 @@ pub(crate) fn prepare_graph_node(
         .map_err(|error| anyhow!("Graph filesystem footprint preparation failed: {error:?}"))?;
     let limits = graph_direct_limits(machine, request_limits)?;
     Ok(PreparedNativeGraphNode {
-        tool,
         request,
         backend,
         limits,
@@ -638,43 +631,9 @@ fn replay_filesystem_disclosed(
     let Ok(backend) = machine.shared_fs.backend_for_request(&request) else {
         return false;
     };
-    let extent = match request.kind() {
-        RequestKind::Copy(_) | RequestKind::Move(_) => MutationExtent::Subtree,
-        RequestKind::Remove(args) if args.recursive => MutationExtent::Subtree,
-        _ => MutationExtent::Exact,
-    };
-    let Ok(paths) = request.access_paths() else {
-        return false;
-    };
-    let mut resolved = Vec::with_capacity(paths.len());
-    for path in paths {
-        let model = if path.follow_final {
-            match path.access {
-                PathAccess::Read => backend.resolve_content_path(&path.path, false),
-                PathAccess::Write => backend.resolve_content_path(&path.path, true),
-                PathAccess::ReadWrite => backend.resolve_content_path(&path.path, false),
-            }
-        } else {
-            Ok(path.path)
-        };
-        let Ok(model) = model else {
-            return false;
-        };
-        resolved.push((model, path.access));
-    }
-    let preflight = resolved
-        .iter()
-        .map(|(path, access)| MutationPath {
-            path,
-            access: match access {
-                PathAccess::Read => MutationAccess::Read,
-                PathAccess::Write => MutationAccess::Write,
-                PathAccess::ReadWrite => MutationAccess::ReadWrite,
-            },
-            extent,
-        })
-        .collect::<Vec<_>>();
-    backend.preflight_mutation(&preflight).is_ok()
+    request
+        .check_mutation(&*backend, MutationScope::IncludeCopySubtrees)
+        .is_ok()
 }
 
 fn enforce_result_budget(
@@ -825,8 +784,8 @@ mod tests {
             .unwrap();
         assert_eq!(a.result_bytes(), machine.config.max_output_bytes);
         assert!(!a.footprint.conflicts(&b.footprint));
-        assert_eq!(a.tool, CoreTool::Read);
-        assert_eq!(b.tool, CoreTool::Write);
+        assert_eq!(a.request.tool(), CoreTool::Read);
+        assert_eq!(b.request.tool(), CoreTool::Write);
 
         let same = prepare_graph_node(&machine, "write", &json!({"path":"a.txt","content":"new"}))
             .unwrap();
@@ -896,6 +855,11 @@ mod tests {
     #[test]
     fn read_projection_preserves_shared_fault_detail() {
         let output = direct::Output {
+            status: aw_tools::filesystem::status::Status {
+                primary: aw_tools::filesystem::status::Primary::Mixed,
+                more: true,
+                incomplete: true,
+            },
             body: Body::Read {
                 data: "prefix".into(),
                 status: Some("mixed ok=prefix fail=io more line=2 byte=7\n".into()),

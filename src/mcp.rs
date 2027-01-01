@@ -10,7 +10,6 @@ mod tools;
 pub(crate) use aw_tools::mutation::{MAX_EDIT_FILES, MAX_EDIT_OPS};
 pub use catalog::*;
 pub(crate) use tools::human_duration;
-#[cfg(test)]
 pub(crate) use tools::shared_native::receipt_profile as shared_receipt_profile;
 #[cfg(test)]
 pub(crate) use tools::shell::ShellArgs;
@@ -31,8 +30,8 @@ use anyhow::{Context, Result, anyhow, bail};
 pub(crate) use aw_mcp_protocol::has_visible_receipt_timestamp as has_visible_receipt_ts;
 pub(crate) use aw_mcp_protocol::stored_receipt_timestamp as stored_receipt_ts;
 use aw_mcp_protocol::{
-    decorate_and_fit_complete_result, fit_complete_result,
-    set_stored_receipt_timestamp as set_stored_receipt_ts, validate_complete_result,
+    ResultProjection, fit_complete_result, set_stored_receipt_timestamp as set_stored_receipt_ts,
+    validate_complete_result,
 };
 use aw_tools::{budget::SerializedResultBytes, sandbox::SandboxMountSpec};
 #[cfg(target_os = "linux")]
@@ -332,6 +331,7 @@ pub(crate) fn serialized_text_tool_result_fixed_len() -> usize {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn serialized_text_tool_result_len(text: &str) -> usize {
     serialized_text_tool_result_fixed_len().saturating_add(serialized_text_content_len(text))
 }
@@ -341,6 +341,22 @@ fn unix_ts_now() -> Result<u64, McpError> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .map_err(|_| McpError::internal_error("system clock is before Unix epoch", None))
+}
+
+pub(crate) fn result_projection(
+    operation: aw_tools::OperationId,
+    stored: Option<u64>,
+    ceiling: SerializedResultBytes,
+) -> Result<ResultProjection, McpError> {
+    let profile = shared_receipt_profile();
+    let timestamp = if profile.timestamps(operation) && stored.is_none() {
+        Some(unix_ts_now()?)
+    } else {
+        stored
+    };
+    Ok(ResultProjection::new(
+        profile, operation, timestamp, ceiling,
+    ))
 }
 
 fn protocol_result_error(error: aw_mcp_protocol::Error) -> McpError {
@@ -358,13 +374,13 @@ pub(crate) fn decorate_native_task_result(
     result: CallToolResult,
     ts: u64,
 ) -> Result<CallToolResult, McpError> {
-    decorate_and_fit_complete_result(
-        tools::shared_native::receipt_profile(),
+    ResultProjection::new(
+        shared_receipt_profile(),
         operation,
-        result,
         Some(ts),
-        SerializedResultBytes::new(usize::MAX).expect("usize::MAX is non-zero"),
+        SerializedResultBytes::new(usize::MAX).expect("nonzero ceiling"),
     )
+    .exact(result)
     .map_err(protocol_result_error)
 }
 
@@ -413,27 +429,9 @@ fn fit_mcp_error_to_budget(error: McpError, budget: Option<usize>) -> McpError {
     McpError::new(code, fitted, None)
 }
 
-struct CountingWriter(usize);
-
-impl std::io::Write for CountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .ok_or_else(|| std::io::Error::other("serialized JSON size overflow"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Exact serialized JSON length without allocating the serialized bytes.
+/// Exact wire size without materializing a serialized copy.
 pub(crate) fn serialized_json_len(value: &impl serde::Serialize) -> Option<usize> {
-    let mut writer = CountingWriter(0);
-    serde_json::to_writer(&mut writer, value).ok()?;
-    Some(writer.0)
+    aw_tools::budget::json_len(value).ok()
 }
 
 /// Worst-case JSON escaping of one payload byte: a control byte becomes
@@ -1933,28 +1931,31 @@ impl LocalMachine {
         tools::shared_native::toolset(self.config.shared_caps, self.config.max_output_bytes)
     }
 
+    pub(crate) fn project_exact(
+        &self,
+        operation: aw_tools::OperationId,
+        result: CallToolResult,
+        limit: usize,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        result_projection(
+            operation,
+            stored_receipt_ts(&result),
+            serialized_result_ceiling(limit)?,
+        )?
+        .try_exact(result)
+        .map_err(protocol_result_error)
+    }
+
+    #[cfg(test)]
     pub(crate) fn exact_decorated_result_len(
         &self,
         operation: aw_tools::OperationId,
         result: CallToolResult,
     ) -> Result<usize, McpError> {
-        let profile = tools::shared_native::receipt_profile();
-        let host_timestamp =
-            if profile.timestamps(operation) && stored_receipt_ts(&result).is_none() {
-                Some(unix_ts_now()?)
-            } else {
-                None
-            };
-        let decorated = decorate_and_fit_complete_result(
-            profile,
-            operation,
-            result,
-            host_timestamp,
-            SerializedResultBytes::new(usize::MAX).expect("usize::MAX is non-zero"),
-        )
-        .map_err(protocol_result_error)?;
-        serialized_json_len(&decorated)
-            .ok_or_else(|| McpError::internal_error("invalid decorated MCP tool result", None))
+        let decorated = self
+            .project_exact(operation, result, usize::MAX)?
+            .expect("no ceiling");
+        aw_mcp_protocol::serialized_result_len(&decorated).map_err(protocol_result_error)
     }
 
     pub(crate) fn stamp_cached_mcp_receipt(
@@ -1990,16 +1991,22 @@ impl LocalMachine {
                 .map(CallToolResponse::Complete)
                 .map_err(protocol_result_error);
         };
-        let profile = tools::shared_native::receipt_profile();
-        let host_timestamp =
-            if profile.timestamps(operation) && stored_receipt_ts(&result).is_none() {
-                Some(unix_ts_now()?)
-            } else {
-                None
-            };
-        decorate_and_fit_complete_result(profile, operation, result, host_timestamp, ceiling)
-            .map(CallToolResponse::Complete)
-            .map_err(protocol_result_error)
+        let projection = result_projection(operation, stored_receipt_ts(&result), ceiling)?;
+        // Credited pages and successful controls are indivisible.
+        if matches!(
+            operation,
+            aw_tools::OperationId::JobsRead
+                | aw_tools::OperationId::JobsAck
+                | aw_tools::OperationId::JobsSend
+                | aw_tools::OperationId::JobsCancel
+        ) && !result.is_error.unwrap_or(false)
+        {
+            projection.exact(result)
+        } else {
+            projection.fit(result)
+        }
+        .map(CallToolResponse::Complete)
+        .map_err(protocol_result_error)
     }
 
     /// Product-owned non-filesystem routes. The canonical filesystem surface is
@@ -2008,6 +2015,9 @@ impl LocalMachine {
     fn all_tools() -> ToolRouter<Self> {
         let mut router = Self::shell_router();
         router.merge(Self::jobs_router());
+        for route in router.map.values_mut() {
+            tools::jobs::with_job_limits(&mut route.attr, crate::limits::DEFAULT_TRANSFER_BYTES);
+        }
         router
     }
 
@@ -2211,7 +2221,11 @@ impl LocalMachine {
             self.config.max_shell_timeout_secs,
             self.config.max_output_bytes,
         );
-        tools::jobs::with_job_limits(&mut tool, self.config.max_output_bytes);
+        if tool.name == "jobs_read"
+            && self.config.max_output_bytes != crate::limits::DEFAULT_TRANSFER_BYTES
+        {
+            tools::jobs::with_job_limits(&mut tool, self.config.max_output_bytes);
+        }
         tools::shared_native::apply_operation_metadata(&mut tool, toolset);
         tool
     }
@@ -3517,6 +3531,19 @@ mod tests {
         );
         let router = LocalMachine::all_tools();
 
+        // AW may add parameter help, never change an existing description,
+        // validation keyword, required field, or host default.
+        let assert_contract = |tool: &Tool, original: &rmcp::model::JsonObject| {
+            let mut actual = (*tool.input_schema).clone();
+            for (key, property) in actual["properties"].as_object_mut().unwrap() {
+                if original["properties"][key].get("description").is_none()
+                    && let Some(help) = property.as_object_mut().unwrap().remove("description")
+                {
+                    assert!(help.as_str().is_some_and(|s| !s.is_empty()));
+                }
+            }
+            assert_eq!(&actual, original);
+        };
         let shell_name = shell_tool_name();
         let mut shell = router.get(shell_name).cloned().expect("platform shell");
         let shell_description = shell.description.clone();
@@ -3548,7 +3575,7 @@ mod tests {
             shell.input_schema["properties"]["max_output_bytes"]["maximum"],
             2048
         );
-        assert_eq!(shell.input_schema, shell_schema);
+        assert_contract(&shell, &shell_schema);
 
         let mut batch = router.get("batch").cloned().expect("batch");
         let batch_description = batch.description.clone();
@@ -3568,7 +3595,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|description| description.contains("receipt ts"))
         );
-        assert_eq!(batch.input_schema, batch_schema);
+        assert_contract(&batch, &batch_schema);
     }
 
     #[test]

@@ -211,89 +211,16 @@ async fn stop_and_quiesce_spool_tasks(job: &JobHandle, stop: &DrainStop) {
     job.wait_spool_writers_idle().await;
 }
 
-/// Product-owned retained-output adapter for the shared Process runtime.
-/// Pipe reads, bounded batching and drain deadlines live in `aw-process`; this
-/// edge owns only the existing Job output writer, notification and drain lease.
-struct SharedProcessOutputSink {
+/// The shared sink retains the Job drain lease through its final notification.
+fn process_sink(
     writer: aw_tools::filesystem::job_manager::OutputWriter,
-    _lifetime: SpoolWriterGuard,
+    lease: SpoolWriterGuard,
     job: JobHandle,
-    finished: bool,
-}
-
-impl SharedProcessOutputSink {
-    fn new(
-        writer: aw_tools::filesystem::job_manager::OutputWriter,
-        lifetime: SpoolWriterGuard,
-        job: JobHandle,
-    ) -> Self {
-        Self {
-            writer,
-            _lifetime: lifetime,
-            job,
-            finished: false,
-        }
-    }
-
-    fn changed(&self) {
-        self.job.notify_output_changed();
-    }
-}
-
-impl aw_process::OutputSink for SharedProcessOutputSink {
-    fn discard_if_full(&mut self, seen: u64) -> Result<bool, aw_process::SinkError> {
-        let discarded = self
-            .writer
-            .discard_if_full(seen)
-            .map_err(|_| aw_process::SinkError)?;
-        if discarded {
-            self.changed();
-        }
-        Ok(discarded)
-    }
-
-    fn append(&mut self, bytes: &[u8]) -> Result<usize, aw_process::SinkError> {
-        let written = self
-            .writer
-            .append(bytes)
-            .map_err(|_| aw_process::SinkError)?;
-        self.changed();
-        Ok(written)
-    }
-
-    fn observe_after_failure(&mut self, seen: u64) -> Result<(), aw_process::SinkError> {
-        self.writer
-            .observe_after_failure(seen)
-            .map_err(|_| aw_process::SinkError)?;
-        self.changed();
-        Ok(())
-    }
-
-    fn mark_failed(&mut self) {
-        let _ = self.writer.mark_failed();
-        self.changed();
-    }
-
-    fn finish(&mut self) -> Result<(), aw_process::SinkError> {
-        let result = self.writer.finish().map_err(|_| aw_process::SinkError);
-        self.finished = true;
-        self.changed();
-        result
-    }
-}
-
-impl Drop for SharedProcessOutputSink {
-    fn drop(&mut self) {
-        if !self.finished {
-            // Dropping before pipe ownership begins (for example a definite
-            // spawn failure) is not an output-write failure. The shared
-            // Process runtime calls mark_failed explicitly for real sink/read
-            // failures before finishing the writer.
-            let _ = self.writer.finish();
-            self.finished = true;
-            self.changed();
-        }
-    }
+) -> impl aw_process::OutputSink {
+    aw_process::job_sink(writer, move || {
+        let _lease = &lease;
+        job.notify_output_changed();
+    })
 }
 
 async fn forward_process_input(
@@ -2665,7 +2592,7 @@ impl LocalMachine {
                     .without_process()
                     .with_context(result_context)
             }
-            aw_process::Error::Io(error) => {
+            error if error.proves_no_start() => {
                 JobCompletion::spawn_failed(error.to_string()).with_context(result_context)
             }
             error => {
@@ -2691,13 +2618,10 @@ impl LocalMachine {
             exit: SharedProcessExit::Unknown,
             stop: Some(SharedProcessStopRecord::unknown(reason)),
             occupancy: SharedProcessOccupancy::Unknown,
+            cleanup: None,
             output: SharedProcessOutputMeta {
-                stdout_bytes: stdout.total_bytes,
-                stderr_bytes: stderr.total_bytes,
-                stdout_truncated: stdout.truncated,
-                stderr_truncated: stderr.truncated,
-                stdout_complete: false,
-                stderr_complete: false,
+                stdout: stdout.capture(false),
+                stderr: stderr.capture(false),
             },
         }
     }
@@ -2728,10 +2652,7 @@ impl LocalMachine {
         cancel_origin: crate::jobs::CancelOrigin,
         result_context: JobResultContext,
     ) -> JobCompletion {
-        let reason = terminal.stop.and_then(|record| record.reason);
-        let success = terminal.exit == SharedProcessExit::Code(0)
-            && terminal.occupancy != SharedProcessOccupancy::Live;
-        let completion = match reason {
+        let completion = match terminal.stop_reason() {
             Some(SharedProcessStopReason::Timeout) => JobCompletion::timed_out(stdout, stderr),
             Some(SharedProcessStopReason::Cancelled) => {
                 JobCompletion::cancelled(stdout, stderr).with_cancel_origin(cancel_origin)
@@ -2750,7 +2671,10 @@ impl LocalMachine {
                     stdout,
                     stderr,
                 ),
-                exit => JobCompletion::completed_with_exit(exit, success, stdout, stderr),
+                _ => {
+                    return JobCompletion::completed_process(terminal, stdout, stderr)
+                        .with_context(result_context);
+                }
             },
         };
         completion
@@ -2785,9 +2709,8 @@ impl LocalMachine {
             return JobCompletion::cancelled(StreamSummary::default(), StreamSummary::default())
                 .with_context(result_context);
         }
-        // Reserve exactly the two product drain leases before the Start
-        // checkpoint. Once reserved, seal registration: no later output writer
-        // may appear after the external effect begins.
+        // Reserve this node's two drains. Only Job settlement or shutdown
+        // can seal registration; a Graph sibling may still need its pair.
         let Some([stdout_guard, stderr_guard]) = job.begin_spool_writers() else {
             let _ = shared_writers.stdout.finish();
             let _ = shared_writers.stderr.finish();
@@ -2796,8 +2719,6 @@ impl LocalMachine {
                 .with_cancel_origin(crate::jobs::CancelOrigin::Connector)
                 .with_context(result_context);
         };
-        job.seal_spool_writers();
-
         // Running is the execution-budget boundary. Queueing, preparation and
         // output admission above do not consume the command timeout.
         let Some(deadline) = Instant::now().checked_add(Duration::from_secs(timeout_secs)) else {
@@ -2824,10 +2745,8 @@ impl LocalMachine {
             .with_context(result_context);
         }
 
-        let stdout_sink =
-            SharedProcessOutputSink::new(shared_writers.stdout, stdout_guard, job.clone());
-        let stderr_sink =
-            SharedProcessOutputSink::new(shared_writers.stderr, stderr_guard, job.clone());
+        let stdout_sink = process_sink(shared_writers.stdout, stdout_guard, job.clone());
+        let stderr_sink = process_sink(shared_writers.stderr, stderr_guard, job.clone());
         let stdin_open = stdin_text.is_some() || interactive;
         let spawn_cancel = job.cancel.clone();
         let spawn_cancel_signal = job.cancel.clone();
@@ -3538,6 +3457,18 @@ mod tests {
         assert_eq!(completion.status, crate::jobs::JobStatus::TimedOut);
         assert!(completion.process_not_started);
         assert!(completion.process_terminal.is_none());
+
+        let uncertain = LocalMachine::spawn_error_completion(
+            aw_process::Error::Io(std::io::Error::other("pipe setup")),
+            &job,
+            1,
+            completion.context.unwrap(),
+        );
+        assert!(!uncertain.process_not_started);
+        assert_eq!(uncertain.status, crate::jobs::JobStatus::Unknown);
+        let output = uncertain.process_terminal.unwrap().output;
+        assert!(!output.complete());
+        assert_eq!(output.stdout.exact_total(), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5369,10 +5300,10 @@ mod tests {
                     crate::jobs::OutputPageRequest {
                         node: None,
                         stream: Some(crate::jobs::JobOutputStream::Stdout),
-                        offset: 0,
+                        position: aw_tools::filesystem::job_manager::OutputPosition::Absolute(0),
                         requested_bytes: raw(4096),
                         response_ceiling: serialized(16 * 1024),
-                        base64: false,
+                        encoding: aw_tools::filesystem::job_manager::JobReadEncoding::Text,
                     },
                 )
                 .unwrap(),
@@ -5416,10 +5347,10 @@ mod tests {
                 crate::jobs::OutputPageRequest {
                     node: None,
                     stream: Some(crate::jobs::JobOutputStream::Stdout),
-                    offset: 0,
+                    position: aw_tools::filesystem::job_manager::OutputPosition::Absolute(0),
                     requested_bytes: raw(4096),
                     response_ceiling: serialized(16 * 1024),
-                    base64: false,
+                    encoding: aw_tools::filesystem::job_manager::JobReadEncoding::Text,
                 },
                 1_000,
             )
@@ -5438,7 +5369,8 @@ mod tests {
             .await
             .expect("jobs_read woke after retained output")
             .unwrap();
-        let page: Value = serde_json::from_str(&rendered).unwrap();
+        let page: Value =
+            serde_json::from_str(&rendered.content[0].as_text().unwrap().text).unwrap();
         assert!(page["data"].as_str().unwrap().contains("delayed"), "{page}");
 
         writers.stdout.finish().unwrap();
