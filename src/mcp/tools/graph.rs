@@ -46,7 +46,7 @@ pub(crate) struct GraphArgs {
     pub(crate) title: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GraphShellArgs {
     command: String,
@@ -65,19 +65,18 @@ struct GraphShellArgs {
 }
 
 impl GraphShellArgs {
-    fn shell_args(&self) -> ShellArgs {
+    fn into_shell_args(self) -> ShellArgs {
         ShellArgs {
-            command: self.command.clone(),
-            dir: self.dir.clone(),
-            stdin: self.stdin.clone(),
+            command: self.command,
+            dir: self.dir,
+            stdin: self.stdin,
             timeout_secs: self.timeout_secs,
             max_output_bytes: self.max_output_bytes,
-            writes: self.writes.clone(),
+            writes: self.writes,
         }
     }
 }
 
-#[derive(Clone)]
 struct PreparedShellNode {
     args: ShellArgs,
     interactive: bool,
@@ -88,7 +87,6 @@ struct PreparedShellNode {
     runtime_binding: [u8; 32],
 }
 
-#[derive(Clone)]
 enum PreparedNode {
     Native(Box<shared_native::PreparedNativeGraphNode>),
     Shell(Box<PreparedShellNode>),
@@ -126,17 +124,15 @@ impl PreparedNode {
 pub(crate) struct PreparedGraph {
     graph: Graph,
     plans: Vec<NodePlan>,
-    nodes: Arc<Vec<PreparedNode>>,
+    nodes: Vec<PreparedNode>,
     width: usize,
     shell_guard_generation: Option<[u8; 32]>,
 }
 
-#[derive(Clone)]
 struct GraphRuntime {
     shell: super::shell::ShellRuntime,
     operation_gate: Arc<tokio::sync::RwLock<()>>,
     serialize: bool,
-    nodes: Arc<Vec<PreparedNode>>,
 }
 
 fn resolve_node(machine: &LocalMachine, name: &str) -> Option<NodeTool> {
@@ -153,7 +149,7 @@ fn resolve_node(machine: &LocalMachine, name: &str) -> Option<NodeTool> {
 
 fn shell_footprint(
     machine: &LocalMachine,
-    args: &GraphShellArgs,
+    args: &ShellArgs,
     working_dir: &Path,
 ) -> Result<Footprint> {
     use aw_tools::filesystem::write_hint::{WriteHint, normalize};
@@ -191,28 +187,28 @@ fn shell_footprint(
     Ok(Footprint::new(scopes, false, false).unwrap_or_else(|_| Footprint::unknown(false, true)))
 }
 
-fn validate_shell_arguments(machine: &LocalMachine, arguments: &Value) -> bool {
-    let Ok(args) = serde_json::from_value::<GraphShellArgs>(arguments.clone()) else {
-        return false;
-    };
+fn parse_shell_arguments(machine: &LocalMachine, arguments: &Value) -> Result<GraphShellArgs> {
+    let args = GraphShellArgs::deserialize(arguments)?;
     if args
         .stdin
         .as_ref()
         .is_some_and(|stdin| stdin.len() > machine.config.max_write_bytes)
     {
-        return false;
+        bail!("Graph shell stdin exceeds the current write limit");
     }
     // Full dir/executable authority is prepared asynchronously below. Here the
     // Graph compiler only validates the model-visible shape and hint syntax.
     if aw_tools::filesystem::path::validate(&args.dir).is_err() {
-        return false;
+        bail!("invalid Graph shell directory");
     }
     let cwd = if args.dir == "." {
         machine.config.access.base_dir.clone()
     } else {
         machine.config.access.base_dir.join(&args.dir)
     };
-    aw_tools::filesystem::write_hint::normalize(&cwd, args.writes.as_deref()).is_ok()
+    aw_tools::filesystem::write_hint::normalize(&cwd, args.writes.as_deref())
+        .map_err(|_| anyhow!("invalid shell writes scheduling hint"))?;
+    Ok(args)
 }
 
 fn runtime_binding(
@@ -237,14 +233,15 @@ async fn prepare_shell_node(
     arguments: &Value,
     authority: [u8; 32],
 ) -> Result<PreparedShellNode> {
-    let args: GraphShellArgs = serde_json::from_value(arguments.clone())?;
-    let shell_args = args.shell_args();
+    let args = parse_shell_arguments(machine, arguments)?;
+    let interactive = args.interactive;
+    let shell_args = args.into_shell_args();
     let runtime = machine.shell_runtime();
     let powershell = matches!(tool, NodeTool::Pwsh | NodeTool::Powershell);
     let (_command, working_dir, guard_generation) = runtime
         .prepare_shell_command(&shell_args, powershell)
         .await?;
-    let footprint = shell_footprint(machine, &args, &working_dir)?;
+    let footprint = shell_footprint(machine, &shell_args, &working_dir)?;
     let timeout_secs = resolve_capped(
         shell_args.timeout_secs,
         machine.config.max_shell_timeout_secs,
@@ -252,7 +249,7 @@ async fn prepare_shell_node(
     let output_limit = runtime.output_limit(shell_args.max_output_bytes);
     Ok(PreparedShellNode {
         args: shell_args,
-        interactive: args.interactive,
+        interactive,
         footprint,
         timeout_secs,
         output_limit,
@@ -271,17 +268,6 @@ async fn prepare_compiled(machine: &LocalMachine, graph: Graph) -> Result<Prepar
     for step in graph.steps() {
         if resolve_node(machine, step.tool.name()) != Some(step.tool) {
             bail!("Graph tool {} is no longer granted", step.tool.name());
-        }
-        let valid = if step.tool.native().is_some() {
-            shared_native::validate_graph_arguments(machine, step.tool.name(), &step.arguments)
-        } else {
-            validate_shell_arguments(machine, &step.arguments)
-        };
-        if !valid {
-            bail!(
-                "Graph node {} is no longer valid under current policy",
-                step.tool.name()
-            );
         }
         let prepared = if step.tool.native().is_some() {
             PreparedNode::Native(Box::new(shared_native::prepare_graph_node(
@@ -313,7 +299,7 @@ async fn prepare_compiled(machine: &LocalMachine, graph: Graph) -> Result<Prepar
     Ok(PreparedGraph {
         graph,
         plans,
-        nodes: Arc::new(nodes),
+        nodes,
         width,
         shell_guard_generation,
     })
@@ -328,7 +314,7 @@ pub(crate) async fn prepare(machine: &LocalMachine, ops: Vec<Value>) -> Result<P
             if node.native().is_some() {
                 shared_native::validate_graph_arguments(machine, node.name(), arguments)
             } else {
-                validate_shell_arguments(machine, arguments)
+                parse_shell_arguments(machine, arguments).is_ok()
             }
         },
     )
@@ -464,52 +450,53 @@ fn start_native(job: &JobHandle, coordinate: usize, claimed_sequence: u64) -> Re
 }
 
 async fn execute_native(
-    manager: Arc<SharedJobManager>,
-    id: String,
+    manager: &SharedJobManager,
     coordinate: usize,
     claimed_sequence: u64,
     node: shared_native::PreparedNativeGraphNode,
-    job: JobHandle,
+    job: &JobHandle,
 ) -> Result<()> {
+    let id = &job.id;
     let owner = manager
-        .job_output_owner(&id)
+        .job_output_owner(id)
         .map_err(|error| anyhow!("cannot derive Graph output owner: {error:?}"))?;
     if let Err(error) = manager.attach_output_reserved(
-        &id,
+        id,
         coordinate,
         OutputStream::Result,
         [owner],
         node.result_bytes() as u64,
     ) {
         return settle_prelaunch_failure(
-            &manager,
-            &job,
+            manager,
+            job,
             coordinate,
             claimed_sequence,
             &format!("fail result capacity unavailable: {error:?}"),
         );
     }
     if job.cancel.is_cancelled() {
-        finish_if_present(&manager, &id, coordinate, OutputStream::Result);
-        return settle_unlaunched(&job, coordinate, claimed_sequence);
+        finish_if_present(manager, id, coordinate, OutputStream::Result);
+        return settle_unlaunched(job, coordinate, claimed_sequence);
     }
     if !node.footprint_is_current() {
         return settle_prelaunch_failure(
-            &manager,
-            &job,
+            manager,
+            job,
             coordinate,
             claimed_sequence,
             "fail filesystem topology changed after Graph preflight; restart the Graph",
         );
     }
-    let running_sequence = start_native(&job, coordinate, claimed_sequence)?;
+    let running_sequence = start_native(job, coordinate, claimed_sequence)?;
     let cancellation = job.cancel.token();
+    let result_bytes = node.result_bytes();
     let outcome = crate::blocking::run(|| node.execute_graph(&cancellation));
-    if outcome.text.len() > node.result_bytes() {
-        let _ = manager.mark_output_failed(&id, coordinate, OutputStream::Result, 0);
-        finish_if_present(&manager, &id, coordinate, OutputStream::Result);
+    if outcome.text.len() > result_bytes {
+        let _ = manager.mark_output_failed(id, coordinate, OutputStream::Result, 0);
+        finish_if_present(manager, id, coordinate, OutputStream::Result);
         return settle_running(
-            &job,
+            job,
             coordinate,
             running_sequence,
             Status {
@@ -521,18 +508,18 @@ async fn execute_native(
     }
     let retained = manager
         .append_output(
-            &id,
+            id,
             coordinate,
             OutputStream::Result,
             outcome.text.as_bytes(),
         )
         .map_err(|error| anyhow!("cannot retain native Graph result: {error:?}"))?;
     manager
-        .finish_output(&id, coordinate, OutputStream::Result)
+        .finish_output(id, coordinate, OutputStream::Result)
         .map_err(|error| anyhow!("cannot seal native Graph result: {error:?}"))?;
     if retained != outcome.text.len() {
         return settle_running(
-            &job,
+            job,
             coordinate,
             running_sequence,
             Status {
@@ -542,23 +529,23 @@ async fn execute_native(
             },
         );
     }
-    settle_running(&job, coordinate, running_sequence, outcome.status)
+    settle_running(job, coordinate, running_sequence, outcome.status)
 }
 
 async fn execute_shell(
-    runtime: GraphRuntime,
-    manager: Arc<SharedJobManager>,
-    id: String,
+    runtime: &GraphRuntime,
+    manager: &SharedJobManager,
     coordinate: usize,
     claimed_sequence: u64,
     node: PreparedShellNode,
-    job: JobHandle,
+    job: &JobHandle,
 ) -> Result<()> {
+    let id = &job.id;
     let owner = manager
-        .job_output_owner(&id)
+        .job_output_owner(id)
         .map_err(|error| anyhow!("cannot derive shell Graph output owner: {error:?}"))?;
     let (stdout, stderr) = match manager.attach_shell_outputs(
-        &id,
+        id,
         coordinate,
         owner,
         SHELL_RESULT_BYTES as u64,
@@ -567,8 +554,8 @@ async fn execute_shell(
         Ok(writers) => writers,
         Err(error) => {
             return settle_prelaunch_failure(
-                &manager,
-                &job,
+                manager,
+                job,
                 coordinate,
                 claimed_sequence,
                 &format!("fail shell output capacity unavailable: {error:?}"),
@@ -582,11 +569,11 @@ async fn execute_shell(
     {
         Ok(prepared) => prepared,
         Err(error) => {
-            finish_if_present(&manager, &id, coordinate, OutputStream::Stdout);
-            finish_if_present(&manager, &id, coordinate, OutputStream::Stderr);
+            finish_if_present(manager, id, coordinate, OutputStream::Stdout);
+            finish_if_present(manager, id, coordinate, OutputStream::Stderr);
             return settle_prelaunch_failure(
-                &manager,
-                &job,
+                manager,
+                job,
                 coordinate,
                 claimed_sequence,
                 &format!("fail shell preparation changed: {error}"),
@@ -594,11 +581,11 @@ async fn execute_shell(
         }
     };
     if guard_generation != node.guard_generation {
-        finish_if_present(&manager, &id, coordinate, OutputStream::Stdout);
-        finish_if_present(&manager, &id, coordinate, OutputStream::Stderr);
+        finish_if_present(manager, id, coordinate, OutputStream::Stdout);
+        finish_if_present(manager, id, coordinate, OutputStream::Stderr);
         return settle_prelaunch_failure(
-            &manager,
-            &job,
+            manager,
+            job,
             coordinate,
             claimed_sequence,
             "fail shell authority changed after Graph preflight",
@@ -637,26 +624,26 @@ async fn execute_shell(
         ),
     };
     if manager
-        .append_output(&id, coordinate, OutputStream::Result, compact.as_bytes())
+        .append_output(id, coordinate, OutputStream::Result, compact.as_bytes())
         .is_err()
     {
-        let _ = manager.mark_output_failed(&id, coordinate, OutputStream::Result, 0);
+        let _ = manager.mark_output_failed(id, coordinate, OutputStream::Result, 0);
     }
-    finish_if_present(&manager, &id, coordinate, OutputStream::Result);
-    finish_if_present(&manager, &id, coordinate, OutputStream::Stdout);
-    finish_if_present(&manager, &id, coordinate, OutputStream::Stderr);
+    finish_if_present(manager, id, coordinate, OutputStream::Result);
+    finish_if_present(manager, id, coordinate, OutputStream::Stdout);
+    finish_if_present(manager, id, coordinate, OutputStream::Stderr);
 
-    job.with_shared_transition(|shared| match shared.node_state(&id, coordinate) {
+    job.with_shared_transition(|shared| match shared.node_state(id, coordinate) {
         Ok(NodeState::Running { sequence }) => match terminal {
             Some(terminal) => shared
                 .settle_process_with_status(
-                    &id,
+                    id,
                     aw_tools::filesystem::job_manager::ProcessSettlement {
                         coordinate,
                         expected: NodeState::Running { sequence },
                         terminal,
                         status,
-                        sequence: next_sequence(shared, &id)?,
+                        sequence: next_sequence(shared, id)?,
                     },
                     |_, _| Ok::<_, JournalError>(()),
                 )
@@ -664,18 +651,18 @@ async fn execute_shell(
                 .map_err(|error| anyhow!("cannot settle ShellNode: {error:?}")),
             None => shared
                 .settle(
-                    &id,
+                    id,
                     coordinate,
                     NodeState::Running { sequence },
                     status,
-                    next_sequence(shared, &id)?,
+                    next_sequence(shared, id)?,
                     |_, _| Ok::<_, JournalError>(()),
                 )
                 .map_err(|error| anyhow!("cannot settle running ShellNode: {error:?}")),
         },
         Ok(NodeState::Claimed { sequence }) => shared
             .settle(
-                &id,
+                id,
                 coordinate,
                 NodeState::Claimed { sequence },
                 Status {
@@ -683,7 +670,7 @@ async fn execute_shell(
                     more: false,
                     incomplete: false,
                 },
-                next_sequence(shared, &id)?,
+                next_sequence(shared, id)?,
                 |_, _| Ok::<_, JournalError>(()),
             )
             .map_err(|error| anyhow!("cannot settle claimed ShellNode: {error:?}")),
@@ -696,67 +683,31 @@ async fn execute_shell(
 }
 
 async fn execute_claimed(
-    runtime: GraphRuntime,
-    manager: Arc<SharedJobManager>,
-    id: String,
+    runtime: &GraphRuntime,
+    manager: &SharedJobManager,
     coordinate: usize,
     claimed_sequence: u64,
-    job: JobHandle,
+    node: PreparedNode,
+    job: &JobHandle,
 ) -> Result<()> {
-    let node = runtime.nodes[coordinate - 1].clone();
     #[cfg(windows)]
-    if !runtime.serialize {
-        match &node {
-            PreparedNode::Native(native) if native.tool().action() == Action::Read => {
-                let _guard = runtime.operation_gate.read().await;
-                return match node {
-                    PreparedNode::Native(native) => {
-                        execute_native(manager, id, coordinate, claimed_sequence, *native, job)
-                            .await
-                    }
-                    PreparedNode::Shell(_) => unreachable!(),
-                };
+    let _guard = if runtime.serialize {
+        None // The whole Graph already holds the write gate.
+    } else {
+        use futures_util::future::Either;
+        Some(match &node {
+            PreparedNode::Native(native) if native.request.tool().action() == Action::Read => {
+                Either::Left(runtime.operation_gate.read().await)
             }
-            _ => {
-                let _guard = runtime.operation_gate.write().await;
-                return match node {
-                    PreparedNode::Native(native) => {
-                        execute_native(manager, id, coordinate, claimed_sequence, *native, job)
-                            .await
-                    }
-                    PreparedNode::Shell(shell) => {
-                        execute_shell(
-                            runtime,
-                            manager,
-                            id,
-                            coordinate,
-                            claimed_sequence,
-                            *shell,
-                            job,
-                        )
-                        .await
-                    }
-                };
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = &runtime.operation_gate;
+            _ => Either::Right(runtime.operation_gate.write().await),
+        })
+    };
     match node {
         PreparedNode::Native(native) => {
-            execute_native(manager, id, coordinate, claimed_sequence, *native, job).await
+            execute_native(manager, coordinate, claimed_sequence, *native, job).await
         }
         PreparedNode::Shell(shell) => {
-            execute_shell(
-                runtime,
-                manager,
-                id,
-                coordinate,
-                claimed_sequence,
-                *shell,
-                job,
-            )
-            .await
+            execute_shell(runtime, manager, coordinate, claimed_sequence, *shell, job).await
         }
     }
 }
@@ -867,10 +818,18 @@ fn settle_abort(job: &JobHandle) -> Result<()> {
     job.with_shared_transition(|manager| settle_abort_inner(manager, &job.id))
 }
 
-async fn run_inner(
+async fn run(
     runtime: GraphRuntime,
-    job: JobHandle,
+    nodes: Vec<PreparedNode>,
+    job: &JobHandle,
 ) -> Result<aw_tools::filesystem::job_manager::Snapshot> {
+    let _guard = if runtime.serialize {
+        Some(runtime.operation_gate.write().await)
+    } else {
+        None
+    };
+    // Each successful claim consumes exactly one prepared request.
+    let mut nodes: Vec<_> = nodes.into_iter().map(Some).collect();
     let manager = job.shared_manager()?;
     loop {
         let snapshot = manager
@@ -930,21 +889,17 @@ async fn run_inner(
             let Some(claimed_sequence) = claimed_sequence else {
                 break;
             };
-            let node_runtime = runtime.clone();
-            let node_manager = manager.clone();
-            let node_id = job.id.clone();
-            let node_job = job.clone();
-            wave.push(async move {
-                execute_claimed(
-                    node_runtime,
-                    node_manager,
-                    node_id,
-                    coordinate,
-                    claimed_sequence,
-                    node_job,
-                )
-                .await
-            });
+            let node = nodes[coordinate - 1]
+                .take()
+                .ok_or_else(|| anyhow!("Graph node {coordinate} already claimed"))?;
+            wave.push(execute_claimed(
+                &runtime,
+                &manager,
+                coordinate,
+                claimed_sequence,
+                node,
+                job,
+            ));
         }
         if wave.is_empty() {
             tokio::task::yield_now().await;
@@ -975,22 +930,9 @@ async fn run_inner(
             }
         }
         if let Some(error) = fatal {
-            settle_abort(&job)?;
+            settle_abort(job)?;
             return Err(error);
         }
-    }
-}
-
-async fn run(
-    runtime: GraphRuntime,
-    job: JobHandle,
-) -> Result<aw_tools::filesystem::job_manager::Snapshot> {
-    if runtime.serialize {
-        let gate = runtime.operation_gate.clone();
-        let _guard = gate.write().await;
-        run_inner(runtime, job).await
-    } else {
-        run_inner(runtime, job).await
     }
 }
 
@@ -1005,7 +947,6 @@ pub(crate) async fn start(
         shell: machine.shell_runtime(),
         operation_gate: machine.operation_gate.clone(),
         serialize: machine.serialize,
-        nodes: prepared.nodes.clone(),
     };
     let graph = prepared.graph;
     let plans = prepared.plans;
@@ -1043,7 +984,7 @@ pub(crate) async fn start(
                 });
                 return JobCompletion::cancelled(Default::default(), Default::default());
             }
-            match AssertUnwindSafe(run(runtime, job.clone()))
+            match AssertUnwindSafe(run(runtime, prepared.nodes, &job))
                 .catch_unwind()
                 .await
             {
@@ -1354,20 +1295,19 @@ mod tests {
         let machine = test_support::test_machine(root.clone());
         let absolute = root.join("absolute.txt");
         let absolute = absolute.to_str().unwrap().replace('\\', "/");
-        let absolute_args = GraphShellArgs {
+        let absolute_args = ShellArgs {
             command: "true".into(),
             dir: ".".into(),
             stdin: None,
             timeout_secs: None,
             max_output_bytes: None,
             writes: Some(vec![absolute]),
-            interactive: false,
         };
         let absolute_footprint = shell_footprint(&machine, &absolute_args, &root).unwrap();
         assert!(!absolute_footprint.unknown_write());
         assert_eq!(absolute_footprint.scopes().len(), 1);
 
-        let empty_args = GraphShellArgs {
+        let empty_args = ShellArgs {
             writes: Some(Vec::new()),
             ..absolute_args.clone()
         };
@@ -1375,7 +1315,7 @@ mod tests {
         assert!(!empty.unknown_write());
         assert!(empty.scopes().is_empty());
 
-        let unknown_args = GraphShellArgs {
+        let unknown_args = ShellArgs {
             writes: None,
             ..absolute_args
         };
@@ -1388,20 +1328,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let machine = test_support::test_machine(root.clone());
-        let invalid = GraphShellArgs {
+        let invalid = ShellArgs {
             command: "true".into(),
             dir: ".".into(),
             stdin: None,
             timeout_secs: None,
             max_output_bytes: None,
             writes: Some(vec!["src/*.rs".into()]),
-            interactive: false,
         };
         assert!(shell_footprint(&machine, &invalid, &root).is_err());
 
         let child = root.join("child");
         fs::create_dir(&child).unwrap();
-        let advisory = GraphShellArgs {
+        let advisory = ShellArgs {
             writes: Some(vec!["../outside-advisory".into()]),
             ..invalid
         };

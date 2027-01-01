@@ -317,7 +317,6 @@ fn direct_limits(
     })
 }
 
-#[derive(Clone)]
 pub(crate) struct PreparedNativeGraphNode {
     pub(crate) request: request::Request,
     pub(crate) backend: Arc<super::super::shared_fs::SharedBackend>,
@@ -342,13 +341,13 @@ impl PreparedNativeGraphNode {
     }
 
     pub(crate) fn execute_graph(
-        &self,
+        self,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> NativeGraphOutcome {
         match self.execute(cancellation) {
             Ok(output) => {
                 let status = output.status;
-                let text = direct::graph_text(&output).unwrap_or_else(|| {
+                let text = output.body.into_text().unwrap_or_else(|| {
                     "unknown native Graph result is not text-projectable".into()
                 });
                 NativeGraphOutcome { text, status }
@@ -375,16 +374,13 @@ impl PreparedNativeGraphNode {
         }
     }
 
-    pub(crate) fn execute(
-        &self,
+    fn execute(
+        self,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<direct::Output, direct::Error<BackendError>> {
-        direct::execute(
-            self.backend.as_ref(),
-            self.request.clone(),
-            self.limits,
-            &|| cancellation.is_cancelled(),
-        )
+        direct::execute(self.backend.as_ref(), self.request, self.limits, &|| {
+            cancellation.is_cancelled()
+        })
     }
 }
 
@@ -762,6 +758,18 @@ mod tests {
         );
         let a = prepare_graph_node(&machine, "read", &json!({"path":"a.txt","numbered":false}))
             .unwrap();
+        assert!(matches!(a.request.kind(), request::RequestKind::Read(_)));
+        let _ = a.backend.identities().unwrap();
+        let b = prepare_graph_node(&machine, "write", &json!({"path":"b.txt","content":"new"}))
+            .unwrap();
+        assert_eq!(a.result_bytes(), machine.config.max_output_bytes);
+        assert!(!a.footprint.conflicts(&b.footprint));
+        assert_eq!(a.request.tool(), CoreTool::Read);
+        assert_eq!(b.request.tool(), CoreTool::Write);
+
+        let same = prepare_graph_node(&machine, "write", &json!({"path":"a.txt","content":"new"}))
+            .unwrap();
+        assert!(a.footprint.conflicts(&same.footprint));
         let output = a
             .execute(&tokio_util::sync::CancellationToken::new())
             .unwrap();
@@ -778,18 +786,6 @@ mod tests {
         assert!(status.is_none());
         assert!(next.is_none());
         assert!(!numbered);
-        assert!(matches!(a.request.kind(), request::RequestKind::Read(_)));
-        let _ = a.backend.identities().unwrap();
-        let b = prepare_graph_node(&machine, "write", &json!({"path":"b.txt","content":"new"}))
-            .unwrap();
-        assert_eq!(a.result_bytes(), machine.config.max_output_bytes);
-        assert!(!a.footprint.conflicts(&b.footprint));
-        assert_eq!(a.request.tool(), CoreTool::Read);
-        assert_eq!(b.request.tool(), CoreTool::Write);
-
-        let same = prepare_graph_node(&machine, "write", &json!({"path":"a.txt","content":"new"}))
-            .unwrap();
-        assert!(a.footprint.conflicts(&same.footprint));
     }
 
     #[test]
