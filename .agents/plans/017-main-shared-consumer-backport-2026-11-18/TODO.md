@@ -487,6 +487,31 @@ Verification on x86_64 Linux, locked Rust 1.98.1 development shell:
       on all 86 tracked Markdown files passed. The default glob also picks
       up two older, ignored files in `.agents/runs/` (18 issues).
 
+### Consumer review
+
+- [!] [Push CI on `578e5e1`](https://github.com/abird-ai/dotlink/actions/runs/53193061416):
+      Linux checks and native macOS passed. Windows tests and the ARM64
+      cross-build failed to compile the obsolete Graph `tool()` call.
+      Artifact validation, upload and installer testing did not run.
+- [x] Select the Windows gate from the prepared request. Consume nodes
+      and result bodies once. Fence ACK lookup and commitment under one
+      admission; keep incomplete legacy stream totals unknown.
+- [x] Require published handles for public status and controls. Take Graph
+      node state and revision together; distinguish sealed tails from EOF.
+      Fit a single list snapshot outside the lock. Preserve the original
+      stdin channel and recheck custody before reserving a revision.
+- [x] Repin all targets to published AW `6af45d4c` and remove the legacy
+      UTF-8 pre-cut. Production trees exclude conformance and Agent Core.
+- [x] At that pin: formatting, strict Linux Clippy and both locked Linux
+      suites (761 passed, one ignored each). The ignored differential
+      passed separately against the signed AW checkout. Both AW stdio
+      cases passed with the production-feature peer. Real stdio also
+      confirmed UTF-8 resumption and rejection of unread ACKs after Finish.
+- [x] Windows ARM64 `cargo check --all-targets --all-features` and debug
+      link passed with warnings on Linux. This is not native execution.
+- [ ] Verify native tests and release artifacts in push CI. Installer
+      execution requires a separate manual workflow.
+
 ### Remaining external / deferred boundaries
 
 - [!] Native Windows Job Object and macOS runtime/deployment validation remain

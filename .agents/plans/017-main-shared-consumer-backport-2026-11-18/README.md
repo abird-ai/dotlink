@@ -39,8 +39,8 @@ logging and deployment behavior.
 
 ## Shared consumer APIs
 
-Dotlink uses [AW 0.17.0](https://github.com/abird-ai/aw/blob/02ad6798b324604efe872c666daf72bf93e57f60/.agents/plans/shared-agent-apis/CONSUMERS.md)
-at `02ad6798b324604efe872c666daf72bf93e57f60` across all targets.
+Dotlink uses [AW 0.17.0](https://github.com/abird-ai/aw/blob/6af45d4c3ac5097f8ffbdeed80876680c58a14b0/.agents/plans/shared-agent-apis/CONSUMERS.md)
+at `6af45d4c3ac5097f8ffbdeed80876680c58a14b0` across all targets.
 Only tests enable `conformance`. The [runtime contract](../../../docs/ARCHITECTURE.md)
 covers finite Job ingress, retained reads, ACK, Process supervision and
 replay disclosure. See the [current checks](TODO.md#shared-consumer-apis)

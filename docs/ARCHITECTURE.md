@@ -513,19 +513,30 @@ AW's `FiniteJobs` supplies the standalone schemas and parser. Dotlink sets the
 page and wait limits, defaults shell nodes to stdout and accepts only omitted
 or explicit `auto` for stdin mode. Remote Start binds the original arguments
 before this normalization. Before writing stdin, dotlink prepares a complete
-timestamped confirmation. Only a confirmed write may return it.
+timestamped confirmation. Only a confirmed write may return it. A send
+reserves channel capacity first. It must still hold the original live stdin
+channel and pass the authority and revision checks when it enqueues input.
+
+Public lookups require publication, not just a retained replay entry.
+An exposed synchronous unknown remains inspectable. Graph node status,
+revision and settlement come from one AW observation. A closed writer alone
+does not prove EOF; a Process tail marks EOF only at the exact source end.
 
 A retained read pins the original Job admission across waits. AW stages the
 raw page and fits it against the complete timestamped MCP result. Dotlink
 rechecks exposure before committing delivery credit for the represented
 bytes. `complete` describes the retained page; `total_bytes` is null when the
-source length is unknown. The synthesized Graph root earns no stream credit.
+source length is unknown. AW defers a split UTF-8 scalar while more bytes
+may follow. If no complete scalar fits, retry the same offset with a larger
+limit or base64. The synthesized Graph root earns no stream credit.
 
-- `jobs_ack` with an offset, even zero, requires contiguous delivery for that
-  owner, node and stream. A tail cannot bridge a gap.
+- Dotlink resolves and commits `jobs_ack` under the same Job admission.
+  An offset, even zero, requires contiguous delivery for that owner, node
+  and stream. A tail cannot bridge a gap.
 - Omit the offset to finish a terminal scope, discarding even unread output
-  for that owner. Explicit `null` is invalid. A committed ACK survives a
-  cleanup failure; reader and Task leases are independent.
+  for that owner. Finish never extends delivery credit, even after physical
+  release. Explicit `null` is invalid. A committed ACK survives a cleanup
+  failure; reader and Task leases are independent.
 
 Each Graph shell registers its drains through `aw_process::job_sink`.
 Only Job settlement or shutdown seals registration. The shell outcome uses
