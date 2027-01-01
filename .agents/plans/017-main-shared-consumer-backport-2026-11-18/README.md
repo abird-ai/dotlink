@@ -37,12 +37,18 @@ Portable semantics move into AW first. Dotlink then consumes those types/helpers
 and retains only product configuration, transport, wire compatibility, operator
 logging and deployment behavior.
 
-## Current sequencing checkpoint
+## Shared consumer APIs
 
-AW final shared implementation is signed/published at
-`b8a46a942a56a5ae5cb7e2a8fad47010fde4d65b`. Dotlink is atomically repinned
-to that exact SHA with no sibling/path dependency and no registry package/version
-churn.
+Dotlink uses [AW 0.17.0](https://github.com/abird-ai/aw/blob/02ad6798b324604efe872c666daf72bf93e57f60/.agents/plans/shared-agent-apis/CONSUMERS.md)
+at `02ad6798b324604efe872c666daf72bf93e57f60` across all targets.
+Only tests enable `conformance`. The [runtime contract](../../../docs/ARCHITECTURE.md)
+covers finite Job ingress, retained reads, ACK, Process supervision and
+replay disclosure. See the [current checks](TODO.md#shared-consumer-apis)
+for the Linux scope and outstanding gates.
+
+## Earlier 0.17 convergence
+
+The initial shared pin was `b8a46a942a56a5ae5cb7e2a8fad47010fde4d65b`.
 
 D1-D7 convergence, the v0.17.x semantic-equivalence gate, the post-review
 `jobs_get` final-envelope/exact-tail hardening, process/control ownership
@@ -51,7 +57,7 @@ dotlink source checkpoint
 `648519add3d174b9e13de81aeca62431591dac6d`
 (`Repin AW and complete process-control hardening`).
 
-Dotlink now consumes shared `ProcessTerminal::status()` directly; the temporary
+That checkpoint used shared `ProcessTerminal::status()` directly; the temporary
 published-pin process-status shim is gone. AW Remote Start issuance is explicitly
 separate from ordinary OAuth through persisted per-client trust epochs and owner
 `trust-aw-bridge` / `untrust-aw-bridge` controls. Exact committed replay is
@@ -106,13 +112,6 @@ remains. Current dotlink exposes no real cumulative semantic-progress source, so
 no heartbeat-derived percentage/total/message is fabricated; shared semantic
 projection remains the required boundary when real facts exist.
 
-Final repinned closeout is green: main **706/0/1**, integrations **42/42**,
-locked strict Clippy/format/lint gates green; the earlier real NixOS flake module check remains green,
-and executable Linux hardware/process/signal native gates green. Trusted-selector
-Bubblewrap runtime smoke is unavailable through this connector, and native
-Windows/macOS runtime/deployment validation remains external. Neither is treated
-as a semantic-equivalence failure or bypassed by weakening trust policy.
-
 ## Active ownership boundary
 
 ### AW owns
@@ -125,7 +124,9 @@ Dotlink must consume rather than duplicate:
   `StopTracker` for Unknown->retry reason preservation;
 - evidence-preserving managed process-tree stop outcome and final
   `ProcessReceipt::stop_record()`;
-- canonical `ProcessTerminal { exit, stop, output }`;
+- canonical Process terminal, occupancy, cleanup, stream capture and shell status;
+- finite Job schemas, read targets, output readiness and delivery credit;
+- resolved mutation preflight and Process-to-Job output sinks;
 - typed Task terminal/failure detail;
 - execution lifecycle event values;
 - typed flat Job/Node references;
@@ -270,7 +271,7 @@ Consume the implemented lightweight `aw-mcp-protocol` helpers:
 - `stored_receipt_timestamp`;
 - `has_visible_receipt_timestamp`;
 - `set_stored_receipt_timestamp`;
-- `decorate_and_fit_complete_result`;
+- `ResultProjection::{exact, try_exact, fit}`;
 - `fit_complete_result`.
 
 Result-level MCP `_meta` is retained by `McpToolResult` and bounded to 16 KiB.
@@ -278,11 +279,9 @@ The shared decorator stores `io.abird/receipt.ts`, preserves that timestamp
 across replay, adds a visible `ts=` sidecar only when absent, and reserves the
 sidecar atomically inside the serialized response ceiling.
 
-Dotlink's local fitter now already matches the shared behavioral contract:
-only text may shrink. Typed media/resources and structured JSON remain
-identity-preserving; if immutable facts cannot fit, the result is an explicit
-budget error rather than replacement prose. D6 therefore retains only the
-shared helper/type adoption, not a behavioral correction.
+Only explicitly clippable text may shrink. Successful controls and credited
+pages use exact projection. Typed media/resources and structured JSON remain
+intact; an immutable result that cannot fit is an explicit budget error.
 
 P7 heartbeat/progress is implemented in shared `aw-mcp-protocol`:
 

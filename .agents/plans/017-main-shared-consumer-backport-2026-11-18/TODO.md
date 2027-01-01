@@ -432,9 +432,8 @@ a reproduced regression.
       `ProcessTerminal::status()` reports Unknown and incomplete, not Fail.
       The first Graph shell seals writer registration for the entire Job,
       so a sibling cannot reserve its drains and the root settles early.
-- [!] The existing local Job patch corrects the expectation and leaves
-      sealing to the Job finisher and shutdown. Its landing remains with
-      its owner, separate from this pin. Working-tree results include it.
+- [x] Both fixes are included in the [consumer update](#shared-consumer-apis)
+      below. The historical checks did not qualify a release.
 
 ### Trusted launcher verification — 2026-12-27
 
@@ -451,6 +450,42 @@ a reproduced regression.
       strict all-target/all-feature Clippy, Alejandra and Markdown passed.
       This supersedes the connector's procfs limitation for these tests,
       not the native-platform, hardware or stronger containment gates.
+
+### Shared consumer APIs
+
+`7ff01c4` — adopt AW 0.17 consumer APIs on `6df23fac`. No release.
+
+- [x] Pin seven direct and eleven locked AW crates to published
+      `02ad6798b324604efe872c666daf72bf93e57f60`. Align Serde with AW
+      (1.0.228, serde_json 1.0.145). Keep conformance test-only.
+- [x] Use finite Job parsing, pinned reads, exact MCP projection, shared
+      Process drains, mutation checks and bounded tunnel encoding.
+      Keep grants, replay, transport deadlines and retention in Dotlink.
+- [x] Reject null ACKs; retain the exact stdin confirmation across delivery.
+      Leave Graph drain admission open for sibling shells. Distinguish an
+      unproved launch or stop from a known terminal outcome.
+
+Verification on x86_64 Linux, locked Rust 1.98.1 development shell:
+
+- [x] `cargo build --locked --offline --all-features`, strict all-target,
+      all-feature Clippy and formatting passed. Linux Cargo metadata and
+      production trees for Linux and all five distribution targets resolve
+      one AW revision without Agent Core, Host, Store or AW's MCP transport.
+      Target resolution is not a cross-build.
+- [x] `cargo test --locked --offline --all-features --no-fail-fast`:
+      716 unit + 44 integration passed both ordinarily and with
+      `DOTLINK_TEST_BWRAP=1` (build-pinned Bubblewrap 0.12.0).
+      The one ignored differential passed separately using
+      `fixture_json()` exported from the signed AW checkout.
+- [x] AW `cargo test -p aw-mcp --lib live_dotlink_stdio -- --ignored`:
+      both tests passed against the production-feature Dotlink debug binary.
+      Typed media survived; a tail could not ACK an unread prefix, and a
+      contiguous read allowed ACK.
+- [x] `nix flake check --offline --no-build` passed after evaluating the
+      module test's generated JSON fixture. No release build or deployment.
+- [x] Alejandra, `git diff --check` and `markdownlint-cli2 --no-globs`
+      on all 86 tracked Markdown files passed. The default glob also picks
+      up two older, ignored files in `.agents/runs/` (18 issues).
 
 ### Remaining external / deferred boundaries
 

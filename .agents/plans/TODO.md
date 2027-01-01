@@ -3,7 +3,7 @@
 ## Active
 
 - [~] P1 DL-060 — @pvl — owner release actions, interoperability, native installer runs and optional release hardening — [details](dotlink-handoff-2026-10-01/TODO.md)
-- [~] P1 017-main-shared-consumer-backport-2026-11-18 — @pvl — D1–D7, issuer cutover and Linux launcher checks passed; native gates and existing Job work separate — [details](017-main-shared-consumer-backport-2026-11-18/TODO.md)
+- [~] P1 017-main-shared-consumer-backport-2026-11-18 — @pvl — AW 0.17 shared APIs and Job fixes in `7ff01c4`; native gates remain — [details](017-main-shared-consumer-backport-2026-11-18/TODO.md)
 - [!] P2 DL-110 — @agent — native Windows/macOS and Windows cross-build checks — [details](dotlink-reliability-2026-10-26/TODO.md)
 - [!] P2 DL-120 — @agent — native Windows/macOS checks — [details](dotlink-recovery-2026-10-26/TODO.md)
 - [!] P2 DL-130 — @agent — native Windows/macOS checks — [details](dotlink-live-credentials-2026-10-26/TODO.md)

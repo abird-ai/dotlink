@@ -21,6 +21,8 @@ not a patch release of 0.17. Some changes also shipped on maintenance branches.
 
 ### Fixed
 
+- `jobs_ack` rejects `offset: null` instead of discarding unread output. Omit the offset only to finish a terminal Job or node. Offset zero still requires a read.
+- Shells in the same Batch can each open their output streams. An ambiguous launch error no longer claims the command never started, and an unproven stop request is not reported as the cause of exit.
 - Retrying a hosted shell or Batch request can recover its original Job receipt without preparing the same operation again against changed files.
 - `grep` respects ignored parent directories and preserves absolute result paths for relative globs. Omitted `before` and `after` inherit `context`; explicit zero overrides it and `null` is rejected.
 

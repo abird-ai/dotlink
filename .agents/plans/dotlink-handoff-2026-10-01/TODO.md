@@ -21,9 +21,9 @@ external, or optional maintenance work. [Planning rules](../README.md#todo-spec)
       and `v0.17.9` point to `576d0a1`. Neither is the head of `main`.
 - [!] Choose the release line and a new version before tagging. Update
       Cargo metadata and verify the resulting `VERSION` and binary together.
-      Resolve the [two clean-source Job failures](../017-main-shared-consumer-backport-2026-11-18/TODO.md#job-baseline-outside-the-mount-scope)
-      and run the full checks on that exact source. Working-tree passes
-      that include the separate Job changes are not a release gate.
+      Include the [Job fixes](../017-main-shared-consumer-backport-2026-11-18/TODO.md#shared-consumer-apis)
+      from `7ff01c4` and rerun the full checks on the release source.
+      Development checks do not qualify release artifacts.
 - [x] `e2c102d`: `nix flake check --offline --no-build` passed on x86_64
       Linux. The module test reads a generated JSON fixture, so disabling
       import from derivation failed even with the fixture present. Rechecked
