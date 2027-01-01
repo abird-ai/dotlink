@@ -408,18 +408,13 @@ impl JobCompletion {
         self
     }
 
-    fn exact_total(&self, stream: JobStream) -> Option<u64> {
-        if let Some(terminal) = self.process_terminal {
-            return match stream {
-                JobStream::Stdout => terminal.output.stdout,
-                JobStream::Stderr => terminal.output.stderr,
-            }
-            .exact_total();
+    fn capture(&self, stream: JobStream) -> StreamCapture {
+        match (self.process_terminal, stream) {
+            (Some(terminal), JobStream::Stdout) => terminal.output.stdout,
+            (Some(terminal), JobStream::Stderr) => terminal.output.stderr,
+            (None, JobStream::Stdout) => self.stdout.capture(self.output_complete),
+            (None, JobStream::Stderr) => self.stderr.capture(self.output_complete),
         }
-        self.output_complete.then_some(match stream {
-            JobStream::Stdout => self.stdout.total_bytes,
-            JobStream::Stderr => self.stderr.total_bytes,
-        })
     }
 
     pub(crate) fn with_process_terminal(mut self, terminal: SharedProcessTerminal) -> Self {
@@ -842,6 +837,13 @@ struct JobState {
 impl JobState {
     fn available(&self, id: &str) -> Option<&JobEntry> {
         self.jobs.get(id).filter(|entry| !entry.expiration_pending)
+    }
+
+    // Public lookup includes exposed Unknown receipts, not private replay state.
+    fn published(&self, id: &str) -> JobResult<&JobEntry> {
+        self.available(id)
+            .filter(|entry| entry.exposure_sequence.is_some())
+            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))
     }
 
     fn available_mut(&mut self, id: &str) -> Option<&mut JobEntry> {
@@ -1928,9 +1930,12 @@ impl JobHandle {
         if entry.completion.is_some() {
             bail!("job settled before stdin custody");
         }
-        if entry.process_inputs.insert(coordinate, sender).is_some() {
+        let std::collections::hash_map::Entry::Vacant(slot) =
+            entry.process_inputs.entry(coordinate)
+        else {
             bail!("Process stdin custody already installed for node {coordinate}");
-        }
+        };
+        slot.insert(sender);
         entry.public_revision = entry.public_revision.saturating_add(1);
         entry.updated_at = chrono::Utc::now().to_rfc3339();
         entry.notify.notify_waiters();
@@ -3163,7 +3168,7 @@ impl JobManager {
         } else {
             "process"
         };
-        match self.inner.shared_jobs.runtime_snapshot(&entry.id) {
+        match self.inner.shared_jobs.get(&entry.id) {
             Ok(snapshot) => {
                 let terminal =
                     if snapshot.lifecycle == SharedLifecycle::Terminal && snapshot.total == 1 {
@@ -3234,69 +3239,42 @@ impl JobManager {
         }
     }
 
+    // The rendered facts and settlement predicate must describe one revision.
     fn standalone_status_locked(
         &self,
         entry: &JobEntry,
         node: Option<usize>,
-    ) -> JobResult<(u64, String)> {
-        let id = entry.id.as_str();
-        if let Some(node) = node {
-            if !entry.shared_graph_authoritative {
-                return Err(JobError::Unknown(
-                    "Process Job ref cannot contain a Graph node".into(),
-                ));
-            }
-            let snapshot = self
-                .inner
-                .shared_jobs
-                .runtime_snapshot(id)
-                .map_err(|error| {
-                    JobError::Internal(anyhow!("cannot inspect shared Graph status: {error:?}"))
-                })?;
-            let node_state = self
-                .inner
-                .shared_jobs
-                .node_state(id, node)
-                .map_err(|error| JobError::Unknown(format!("unavailable Graph node: {error:?}")))?;
-            let graph = self.inner.shared_jobs.graph(id).map_err(|error| {
-                JobError::Internal(anyhow!("cannot inspect shared Job Graph: {error:?}"))
-            })?;
-            let tool = graph
-                .steps()
-                .get(node.saturating_sub(1))
-                .ok_or_else(|| JobError::Unknown(format!("unknown Graph node {node}")))?
-                .tool
-                .name();
-            let terminal = if matches!(node_state, SharedNodeState::Terminal { .. }) {
-                self.inner
-                    .shared_jobs
-                    .process_terminal(id, node)
-                    .map_err(|error| {
-                        JobError::Internal(anyhow!(
-                            "cannot inspect shared Graph node terminal facts: {error:?}"
-                        ))
-                    })?
-            } else {
-                None
-            };
-            let reference = Self::standalone_ref(id, Some(node))?;
-            let rendered = render_plain(
-                Receipt::NodeStatus {
-                    reference: &reference,
-                    tool,
-                    revision: snapshot.sequence,
-                    state: node_state,
-                    journal_unknown: snapshot.journal_unknown,
-                    terminal,
-                },
-                aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
-            )
-            .map_err(|error| {
-                JobError::Internal(anyhow!("cannot render shared Graph node status: {error:?}"))
-            })?;
-            return Ok((snapshot.sequence, rendered));
+    ) -> JobResult<(u64, String, bool)> {
+        let Some(coordinate) = node else {
+            let (revision, text) = self.compact_root_status(entry)?;
+            return Ok((revision, text, entry.status().terminal()));
+        };
+        if !entry.shared_graph_authoritative {
+            return Err(JobError::Unknown(
+                "Process Job ref cannot contain a Graph node".into(),
+            ));
         }
-        self.compact_root_status(entry)
+        let status = self
+            .inner
+            .shared_jobs
+            .exposed_node_status(&entry.id, coordinate)
+            .map_err(|error| JobError::Unknown(format!("unavailable Graph node: {error:?}")))?;
+        let reference = Self::standalone_ref(&entry.id, node)?;
+        let text = render_plain(
+            Receipt::NodeStatus {
+                reference: &reference,
+                tool: status.tool.name(),
+                revision: status.revision,
+                state: status.state,
+                journal_unknown: status.journal_unknown,
+                terminal: status.terminal,
+            },
+            aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
+        )
+        .map_err(|error| {
+            JobError::Internal(anyhow!("cannot render shared Graph node status: {error:?}"))
+        })?;
+        Ok((status.revision, text, status.state.result().is_some()))
     }
 
     pub(crate) fn standalone_status(
@@ -3306,10 +3284,8 @@ impl JobManager {
     ) -> JobResult<(u64, String)> {
         sweep_expired(&self.inner);
         let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        self.standalone_status_locked(entry, node)
+        let (revision, text, _) = self.standalone_status_locked(state.published(id)?, node)?;
+        Ok((revision, text))
     }
 
     /// Render the richest shared factual handoff that fits the host projection,
@@ -3321,11 +3297,9 @@ impl JobManager {
     ) -> JobResult<String> {
         sweep_expired(&self.inner);
         let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+        let entry = state.published(id)?;
         let reference = Self::standalone_ref(id, None)?;
-        match self.inner.shared_jobs.runtime_snapshot(id) {
+        let (revision, full) = match self.inner.shared_jobs.get(id) {
             Ok(snapshot) => {
                 let terminal =
                     if snapshot.lifecycle == SharedLifecycle::Terminal && snapshot.total == 1 {
@@ -3349,94 +3323,47 @@ impl JobManager {
                 .map_err(|error| {
                     JobError::Internal(anyhow!("cannot render shared Job handoff: {error:?}"))
                 })?;
-                if fits(&full) {
-                    return Ok(full);
-                }
-                let concise = render_plain(
-                    Receipt::Handoff {
-                        reference: &reference,
-                        revision: snapshot.sequence,
-                    },
-                    aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
-                )
-                .map_err(|error| {
-                    JobError::Internal(anyhow!(
-                        "cannot render shared compact Job handoff: {error:?}"
-                    ))
-                })?;
-                fits(&concise).then_some(concise).ok_or_else(|| {
-                    JobError::Unknown(
-                        "Job is already admitted, but its handoff exceeds the response budget; list Jobs to recover it without rerunning"
-                            .into(),
-                    )
-                })
+                (snapshot.sequence, full)
             }
             Err(aw_tools::filesystem::job_manager::Error::NotFound)
                 if entry.shared_job.is_none() =>
             {
-                let (_, full) = self.compact_root_status(entry)?;
-                if fits(&full) {
-                    return Ok(full);
-                }
-                let concise = render_plain(
-                    Receipt::Handoff {
-                        reference: &reference,
-                        revision: entry.public_revision,
-                    },
-                    aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
-                )
-                .map_err(|error| {
-                    JobError::Internal(anyhow!(
-                        "cannot render compatibility Job handoff: {error:?}"
-                    ))
-                })?;
-                fits(&concise).then_some(concise).ok_or_else(|| {
-                    JobError::Unknown(
-                        "Job is already admitted, but its handoff exceeds the response budget; list Jobs to recover it without rerunning"
-                            .into(),
-                    )
-                })
+                self.compact_root_status(entry)?
             }
-            Err(error) => Err(JobError::Internal(anyhow!(
-                "cannot inspect shared Job status: {error:?}"
-            ))),
+            Err(error) => {
+                return Err(JobError::Internal(anyhow!(
+                    "cannot inspect shared Job status: {error:?}"
+                )));
+            }
+        };
+        drop(state);
+        if fits(&full) {
+            return Ok(full);
         }
+        let concise = render_plain(
+            Receipt::Handoff {
+                reference: &reference,
+                revision,
+            },
+            aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
+        )
+        .map_err(|error| {
+            JobError::Internal(anyhow!(
+                "cannot render shared compact Job handoff: {error:?}"
+            ))
+        })?;
+        fits(&concise).then_some(concise).ok_or_else(|| {
+            JobError::Unknown(
+                "Job is already admitted, but its handoff exceeds the response budget; list Jobs to recover it without rerunning"
+                    .into(),
+            )
+        })
     }
 
     /// Observe an exact Job or Graph node until settlement or the caller's
     /// deadline. rev is only a status token: stdout, sibling progress and
     /// revision changes do not complete this wait. Execution keeps its own
     /// independent timeout.
-    // The existing Job notify is the sole observation signal; state and node
-    // settlement are always read from their authoritative owners under the
-    // original lock. No public revision is a completion condition.
-    fn standalone_wait_snapshot(
-        &self,
-        id: &str,
-        node: Option<usize>,
-    ) -> JobResult<(String, Arc<Notify>, bool)> {
-        sweep_expired(&self.inner);
-        let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        let (_, rendered) = self.standalone_status_locked(entry, node)?;
-        let settled = if let Some(coordinate) = node {
-            matches!(
-                self.inner
-                    .shared_jobs
-                    .node_state(id, coordinate)
-                    .map_err(|error| {
-                        JobError::Unknown(format!("unavailable Graph node: {error:?}"))
-                    })?,
-                SharedNodeState::Terminal { .. }
-            )
-        } else {
-            entry.status().terminal()
-        };
-        Ok((rendered, entry.notify.clone(), settled))
-    }
-
     pub(crate) async fn standalone_get(
         &self,
         id: &str,
@@ -3450,30 +3377,34 @@ impl JobManager {
                 DOTLINK_JOB_PROFILE.get_wait_max_ms
             )));
         }
+        if wait_ms == 0 {
+            return self.standalone_status(id, node).map(|(_, text)| text);
+        }
         let deadline = TokioInstant::now()
             .checked_add(Duration::from_millis(wait_ms))
             .ok_or_else(|| JobError::Unknown("jobs_get wait window overflow".into()))?;
+        let notify = {
+            let state = self.inner.state.lock().expect("job manager lock");
+            state.published(id)?.notify.clone()
+        };
         loop {
-            let (rendered, notify, settled) = self.standalone_wait_snapshot(id, node)?;
-            if settled || wait_ms == 0 || TokioInstant::now() >= deadline {
-                return Ok(rendered);
-            }
-            // Register before rechecking. A committed transition between the
-            // first snapshot and this point can neither be missed nor mistaken
-            // for an early return on an unrelated revision/output event.
+            // Subscribe before the snapshot. A wake only invalidates it.
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (current, _, settled) = self.standalone_wait_snapshot(id, node)?;
+            let (_, text, settled) = {
+                sweep_expired(&self.inner);
+                let state = self.inner.state.lock().expect("job manager lock");
+                let entry = state.published(id)?;
+                if !Arc::ptr_eq(&notify, &entry.notify) {
+                    return Err(JobError::Unknown(format!("unknown job {id}")));
+                }
+                self.standalone_status_locked(entry, node)?
+            };
             if settled || TokioInstant::now() >= deadline {
-                return Ok(current);
+                return Ok(text);
             }
-            if tokio::time::timeout_at(deadline, notified.as_mut())
-                .await
-                .is_err()
-            {
-                return self.standalone_status(id, node).map(|(_, status)| status);
-            }
+            let _ = tokio::time::timeout_at(deadline, notified).await;
         }
     }
 
@@ -3481,36 +3412,20 @@ impl JobManager {
         &self,
         id: &str,
         node: Option<usize>,
-    ) -> JobResult<Option<(Arc<SharedJobManager>, usize)>> {
+    ) -> JobResult<Option<usize>> {
         let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+        let entry = state.published(id)?;
         let Some(shared) = entry.shared_job.as_ref() else {
             return Ok(None);
         };
-        if !entry.shared_graph_authoritative && node.is_none() {
-            return Ok(Some((shared.manager.clone(), 1)));
-        }
         let Some(coordinate) = node else {
-            return Ok(None);
+            return Ok((!entry.shared_graph_authoritative).then_some(1));
         };
-        let graph = shared.manager.graph(id).map_err(|error| {
-            JobError::Internal(anyhow!(
-                "cannot inspect shared Job Graph for {id}: {error:?}"
-            ))
-        })?;
-        let Some(step) = graph.steps().get(coordinate.saturating_sub(1)) else {
-            return Err(JobError::Unknown(format!(
-                "job {id} node is outside 1..={}",
-                graph.steps().len()
-            )));
-        };
-        Ok(step
-            .tool
-            .native()
-            .is_none()
-            .then(|| (shared.manager.clone(), coordinate)))
+        let status = shared
+            .manager
+            .exposed_node_status(id, coordinate)
+            .map_err(|error| JobError::Unknown(format!("unavailable Graph node: {error:?}")))?;
+        Ok(status.tool.is_shell().then_some(coordinate))
     }
 
     pub(crate) fn standalone_process_tail_fitted(
@@ -3531,7 +3446,7 @@ impl JobManager {
         if tail == 0 {
             return Ok(status);
         }
-        let Some((manager, coordinate)) = self.standalone_process_tail_coordinate(id, node)? else {
+        let Some(coordinate) = self.standalone_process_tail_coordinate(id, node)? else {
             return if requested.is_some() {
                 Err(JobError::Unknown(
                     "jobs_get tail is supported only by Process Job streams".into(),
@@ -3540,6 +3455,7 @@ impl JobManager {
                 Ok(status)
             };
         };
+        let manager = &self.inner.shared_jobs;
         let owner = manager.job_output_owner(id).map_err(|error| {
             JobError::Internal(anyhow!(
                 "cannot derive shared Job output owner for {id}: {error:?}"
@@ -3559,7 +3475,15 @@ impl JobManager {
                                 "\n{stream} [{}..{}]{}:\n",
                                 page.offset,
                                 end,
-                                if page.writer_finished { " eof" } else { "" }
+                                if page.exact_total() == Some(end) {
+                                    " eof"
+                                } else if page.truncated {
+                                    " truncated"
+                                } else if page.writer_finished {
+                                    " drain_incomplete"
+                                } else {
+                                    ""
+                                }
                             ));
                             rendered.push_str(&String::from_utf8_lossy(&page.bytes));
                         }
@@ -3602,71 +3526,69 @@ impl JobManager {
         limit: usize,
         fits: impl Fn(&str) -> bool,
     ) -> JobResult<String> {
-        if !(1..=256).contains(&limit) {
-            return Err(JobError::Unknown(
-                "jobs_list limit must be within 1..=256".into(),
-            ));
+        let max = DOTLINK_JOB_PROFILE.list_page_max;
+        if !(1..=max).contains(&limit) {
+            return Err(JobError::Unknown(format!(
+                "jobs_list limit must be within 1..={max}"
+            )));
         }
         sweep_expired(&self.inner);
         let before = cursor
             .map(|cursor| self.parse_standalone_list_cursor(cursor))
             .transpose()?;
-        let state = self.inner.state.lock().expect("job manager lock");
-        let mut jobs = state
-            .jobs
-            .values()
-            .filter(|entry| {
-                entry.exposure_sequence.is_some()
-                    && !entry.expiration_pending
-                    && before.is_none_or(|before| entry.exposure_sequence.unwrap() < before)
-            })
-            .collect::<Vec<_>>();
-        jobs.sort_by(|left, right| {
-            right
-                .exposure_sequence
-                .cmp(&left.exposure_sequence)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        let available = jobs.len();
-        let selected = jobs.into_iter().take(limit).collect::<Vec<_>>();
-        let render = |count: usize| -> JobResult<String> {
-            let mut rows = Vec::with_capacity(count + 1);
-            for entry in selected.iter().take(count) {
-                rows.push(self.compact_root_status(entry)?.1);
+        let mut page = String::new();
+        let mut boundaries = Vec::new();
+        let more = {
+            let state = self.inner.state.lock().expect("job manager lock");
+            let mut jobs: Vec<_> = state
+                .jobs
+                .values()
+                .filter_map(|entry| {
+                    let sequence = entry.exposure_sequence?;
+                    (!entry.expiration_pending && before.is_none_or(|end| sequence < end))
+                        .then_some((sequence, entry))
+                })
+                .collect();
+            jobs.sort_unstable_by_key(|&(sequence, _)| std::cmp::Reverse(sequence));
+            for &(sequence, entry) in jobs.iter().take(limit) {
+                if !page.is_empty() {
+                    page.push('\n');
+                }
+                page.push_str(&self.compact_root_status(entry)?.1);
+                boundaries.push((page.len(), sequence));
             }
-            if count < available {
-                let boundary = selected
-                    .get(count.saturating_sub(1))
-                    .and_then(|entry| entry.exposure_sequence)
-                    .or(before)
-                    .unwrap_or(u64::MAX);
-                rows.push(format!(
-                    "more cursor={}",
-                    self.standalone_list_cursor(boundary)
-                ));
-            }
-            Ok(rows.join("\n"))
+            jobs.len() > limit
         };
-        if selected.is_empty() {
-            let text = render(0)?;
-            return fits(&text).then_some(text).ok_or_else(|| {
-                JobError::Unknown("jobs_list response budget is too small for page metadata".into())
-            });
+
+        // Render each row once. Fit outside the Job lock, trying the full
+        // page first because the final page drops its continuation.
+        let cursor_line =
+            |sequence| format!("\nmore cursor={}", self.standalone_list_cursor(sequence));
+        if more && let Some(&(_, sequence)) = boundaries.last() {
+            page.push_str(&cursor_line(sequence));
         }
-        let mut best = None;
-        for count in 1..=selected.len() {
-            let candidate = render(count)?;
-            if fits(&candidate) {
-                best = Some(candidate);
-            } else {
-                break;
-            }
+        if fits(&page) {
+            return Ok(page);
         }
-        best.ok_or_else(|| {
-            JobError::Unknown(
+        if boundaries.pop().is_none() {
+            return Err(JobError::Unknown(
+                "jobs_list response budget is too small for page metadata".into(),
+            ));
+        }
+        // Shorter pages all have a fixed-width, URL-safe cursor.
+        let partial = |end: usize, sequence| {
+            let mut candidate = page[..end].to_owned();
+            candidate.push_str(&cursor_line(sequence));
+            candidate
+        };
+        let count = boundaries.partition_point(|&(end, sequence)| fits(&partial(end, sequence)));
+        if count == 0 {
+            return Err(JobError::Unknown(
                 "jobs_list response budget is too small for one complete Job row".into(),
-            )
-        })
+            ));
+        }
+        let (end, sequence) = boundaries[count - 1];
+        Ok(partial(end, sequence))
     }
 
     #[cfg(test)]
@@ -3713,131 +3635,100 @@ impl JobManager {
             )));
         }
 
-        let (sender, transition_gate) = {
-            sweep_expired(&self.inner);
+        sweep_expired(&self.inner);
+        let (coordinate, sender, transition_gate, shell_guard_generation) = {
             let state = self.inner.state.lock().expect("job manager lock");
-            let entry = state
-                .available(id)
-                .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+            let entry = state.published(id)?;
             if entry.status().terminal() {
                 return Err(JobError::Unknown(format!("job {id} is already terminal")));
             }
             if entry.shared_job.is_none() {
                 return Err(JobError::Unknown(
-                    "Process Job is not yet under canonical shared ownership; stdin was not accepted"
-                        .into(),
+                    "Process Job is not yet under canonical shared ownership; stdin was not accepted".into(),
                 ));
             }
             let coordinate = process_input_coordinate(entry, node)?;
-            let sender = entry
-                .process_inputs
-                .get(&coordinate)
-                .cloned()
-                .ok_or_else(|| {
-                    JobError::Unknown(
-                        "Process stdin is not interactive, not ready, closed, or already settled"
-                            .into(),
-                    )
-                })?;
-            (sender, entry.shared_transition_gate.clone())
+            let sender = entry.process_inputs.get(&coordinate).ok_or_else(|| {
+                JobError::Unknown(
+                    "Process stdin is not interactive, not ready, closed, or already settled"
+                        .into(),
+                )
+            })?;
+            (
+                coordinate,
+                sender.clone(),
+                entry.shared_transition_gate.clone(),
+                entry.shell_guard_generation,
+            )
         };
 
-        // Wait for bounded channel capacity before entering the owner transition.
-        // Dropping this permit is effect-free; no revision has been reserved yet.
-        let permit = sender.reserve_owned().await.map_err(|_| {
+        // Acquire capacity without reserving a revision or blocking the owner.
+        let permit = sender.reserve().await.map_err(|_| {
             JobError::Unknown(
                 "Process stdin owner disappeared before acceptance; no input was accepted".into(),
             )
         })?;
 
-        let effect_revision = {
+        let (revision, received) = {
             let _transition = transition_gate
                 .lock()
                 .map_err(|_| JobError::Internal(anyhow!("shared Job transition gate poisoned")))?;
-            let (coordinate, shell_guard_generation, shared_manager) = {
-                let state = self.inner.state.lock().expect("job manager lock");
-                let entry = state
-                    .available(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-                if entry.status().terminal() {
-                    return Err(JobError::Unknown(format!("job {id} is already terminal")));
-                }
-                let shared = entry.shared_job.as_ref().ok_or_else(|| {
-                    JobError::Unknown(
-                        "Process Job lost canonical shared ownership before stdin acceptance"
-                            .into(),
-                    )
-                })?;
-                let coordinate = process_input_coordinate(entry, node)?;
-                if !entry.process_inputs.contains_key(&coordinate) {
-                    return Err(JobError::Unknown(
-                        "Process stdin closed before input acceptance".into(),
-                    ));
-                }
-                (
-                    coordinate,
-                    entry.shell_guard_generation,
-                    shared.manager.clone(),
-                )
-            };
-            let graph = shared_manager.graph(id).map_err(|error| {
-                JobError::Unknown(format!("Process graph unavailable: {error:?}"))
+            let manager = &self.inner.shared_jobs;
+            let reference = Self::standalone_ref(id, node)?;
+            let before = manager.observe_job(&reference).map_err(|error| {
+                JobError::Unknown(format!("Process Job unavailable: {error:?}"))
             })?;
-            let tool = graph
-                .steps()
-                .get(coordinate.saturating_sub(1))
-                .map(|step| step.tool)
-                .ok_or_else(|| JobError::Unknown(format!("unknown Graph node {coordinate}")))?;
-            if !tool.is_shell() {
+            if !before.running_process() {
                 return Err(JobError::Unknown(
-                    "jobs_send target is not an interactive Process node".into(),
+                    "jobs_send target is not a running Process; stdin was not accepted".into(),
                 ));
             }
             verify_authority(ProcessInputAuthority {
-                tool,
+                tool: before.node.expect("running Process has a node").tool,
                 shell_guard_generation,
             })?;
-
-            let before = self
-                .inner
-                .shared_jobs
-                .runtime_snapshot(id)
-                .map_err(|error| {
-                    JobError::Internal(anyhow!(
-                        "cannot inspect shared Job before stdin acceptance: {error:?}"
-                    ))
-                })?;
-            if expected_revision.is_some_and(|expected| expected != before.sequence) {
+            if expected_revision.is_some_and(|expected| expected != before.snapshot.sequence) {
                 return Err(JobError::Unknown(format!(
                     "stale Job revision: expected {expected_revision:?}, current {}",
-                    before.sequence
+                    before.snapshot.sequence
                 )));
             }
-            let revision = self
-                .inner
-                .shared_jobs
-                .compare_and_bump_revision(id, expected_revision)
+
+            // No retirement, replacement or fallible product lookup between
+            // the final custody check, revision reservation and enqueue.
+            let mut state = self.inner.state.lock().expect("job manager lock");
+            let entry = state
+                .available_mut(id)
+                .filter(|entry| Arc::ptr_eq(&transition_gate, &entry.shared_transition_gate))
+                .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+            if entry.status().terminal()
+                || entry.cancel.is_cancelled()
+                || entry.shell_guard_generation != shell_guard_generation
+                || sender.is_closed()
+                || !entry
+                    .process_inputs
+                    .get(&coordinate)
+                    .is_some_and(|current| sender.same_channel(current))
+            {
+                return Err(JobError::Unknown(
+                    "Process stdin custody changed; stdin was not accepted".into(),
+                ));
+            }
+            let revision = manager
+                .compare_and_bump_revision(id, Some(before.snapshot.sequence))
                 .map_err(|error| {
                     JobError::Unknown(format!(
                         "stale Job revision or unavailable stdin target: {error:?}"
                     ))
                 })?;
-
             let (response, received) = oneshot::channel();
-            let _sender = permit.send(ProcessInputRequest { input, response });
-            {
-                let mut state = self.inner.state.lock().expect("job manager lock");
-                let entry = state
-                    .available_mut(id)
-                    .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-                entry.public_revision = entry.public_revision.saturating_add(1);
-                entry.updated_at = chrono::Utc::now().to_rfc3339();
-                entry.notify.notify_waiters();
-            }
+            permit.send(ProcessInputRequest { input, response });
+            entry.public_revision = entry.public_revision.saturating_add(1);
+            entry.updated_at = chrono::Utc::now().to_rfc3339();
+            entry.notify.notify_waiters();
             (revision, received)
         };
 
-        let (revision, received) = effect_revision;
         match received.await {
             Ok(Ok(())) => Ok(revision),
             Ok(Err(message)) => Err(JobError::Unknown(format!(
@@ -3928,9 +3819,7 @@ impl JobManager {
         sweep_expired(&self.inner);
         let (shared_owned, transition_gate) = {
             let state = self.inner.state.lock().expect("job manager lock");
-            let entry = state
-                .available(id)
-                .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+            let entry = state.published(id)?;
             (
                 entry.shared_job.is_some(),
                 entry.shared_transition_gate.clone(),
@@ -3947,15 +3836,11 @@ impl JobManager {
         let _transition = transition_gate
             .lock()
             .map_err(|_| JobError::Internal(anyhow!("shared Job transition gate poisoned")))?;
-        let before = self
-            .inner
-            .shared_jobs
-            .runtime_snapshot(id)
-            .map_err(|error| {
-                JobError::Internal(anyhow!(
-                    "cannot inspect shared Job before cancellation: {error:?}"
-                ))
-            })?;
+        let before = self.inner.shared_jobs.get(id).map_err(|error| {
+            JobError::Internal(anyhow!(
+                "cannot inspect shared Job before cancellation: {error:?}"
+            ))
+        })?;
         if expected_revision.is_some_and(|expected| expected != before.sequence) {
             return Err(JobError::Unknown(format!(
                 "stale Job revision: expected {expected_revision:?}, current {}",
@@ -3994,15 +3879,11 @@ impl JobManager {
             entry.updated_at = chrono::Utc::now().to_rfc3339();
             entry.notify.notify_waiters();
         }
-        let after = self
-            .inner
-            .shared_jobs
-            .runtime_snapshot(id)
-            .map_err(|error| {
-                JobError::Internal(anyhow!(
-                    "cannot inspect shared Job after cancellation: {error:?}"
-                ))
-            })?;
+        let after = self.inner.shared_jobs.get(id).map_err(|error| {
+            JobError::Internal(anyhow!(
+                "cannot inspect shared Job after cancellation: {error:?}"
+            ))
+        })?;
         Ok((true, after.sequence))
     }
 
@@ -4744,12 +4625,12 @@ impl JobManager {
             let entry = state
                 .available_mut(id)
                 .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-            let summary = entry.completion.as_ref().map(|completion| match stream {
-                JobStream::Stdout => completion.stdout,
-                JobStream::Stderr => completion.stderr,
-            });
+            let capture = entry
+                .completion
+                .as_ref()
+                .map(|completion| completion.capture(stream));
             let owner = job_owner_projection(entry, stream)?;
-            let retained = if entry.shared_job.is_none() && summary.is_none() {
+            let retained = if entry.shared_job.is_none() && capture.is_none() {
                 stored_len(stream_path(entry, stream), None)
             } else {
                 owner.retained
@@ -4775,14 +4656,10 @@ impl JobManager {
                 bytes: Vec::new(),
                 next_offset: None,
                 writer_finished: owner.released || entry.status().terminal(),
-                truncated: summary.is_some_and(|s| s.truncated),
-                observed_bytes: summary.map_or(retained, |s| s.total_bytes),
+                truncated: capture.is_some_and(|s| s.truncated),
+                observed_bytes: capture.map_or(retained, |s| s.observed_bytes),
                 retained_bytes: retained,
-                source: if summary.is_some() {
-                    OutputSource::Materialized
-                } else {
-                    OutputSource::Pending
-                },
+                source: capture.map_or(OutputSource::Pending, OutputSource::Pipe),
             };
             entry.readers += 1;
             let lease = JobReadLease {
@@ -4802,13 +4679,6 @@ impl JobManager {
                 page.bytes.resize(available.min(limit as u64) as usize, 0);
                 file.read_exact(&mut page.bytes)
                     .context("cannot read job output")?;
-                if request.encoding == JobReadEncoding::Text
-                    && let Err(error) = std::str::from_utf8(&page.bytes)
-                    && error.error_len().is_none()
-                    && error.valid_up_to() > 0
-                {
-                    page.bytes.truncate(error.valid_up_to());
-                }
             } else {
                 page = self
                     .inner
@@ -4904,15 +4774,10 @@ impl JobManager {
     fn resolve_output_target<'a>(
         &'a self,
         id: &'a str,
+        entry: &JobEntry,
         node: Option<usize>,
         stream: Option<JobOutputStream>,
-    ) -> JobResult<(OutputTarget<'a>, Arc<Notify>)> {
-        sweep_expired(&self.inner);
-        let state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available(id)
-            .filter(|e| e.disposition.exposed())
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+    ) -> JobResult<OutputTarget<'a>> {
         let target = if entry.shared_job.is_some() {
             let target = self
                 .inner
@@ -4938,24 +4803,37 @@ impl JobManager {
                 }
             })
         };
-        Ok((target, entry.notify.clone()))
+        Ok(target)
     }
 
-    // Keep the original product admission live across the publication boundary,
-    // not across a wait, disk read, or serialization.
+    // Resolve and commit controls under one product admission. Reads drop
+    // this lock while waiting, fetching and projecting, then recheck identity.
+    fn with_exposed_job<T>(
+        &self,
+        id: &str,
+        operation: impl FnOnce(&mut JobEntry) -> JobResult<T>,
+    ) -> JobResult<T> {
+        sweep_expired(&self.inner);
+        let mut state = self.inner.state.lock().expect("job manager lock");
+        let entry = state
+            .available_mut(id)
+            .filter(|e| e.disposition.exposed())
+            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+        operation(entry)
+    }
+
     fn with_current_job<T>(
         &self,
         id: &str,
         admission: &Arc<Notify>,
         publish: impl FnOnce(&mut JobEntry) -> JobResult<T>,
     ) -> JobResult<T> {
-        sweep_expired(&self.inner);
-        let mut state = self.inner.state.lock().expect("job manager lock");
-        let entry = state
-            .available_mut(id)
-            .filter(|e| e.disposition.exposed() && Arc::ptr_eq(admission, &e.notify))
-            .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
-        publish(entry)
+        self.with_exposed_job(id, |entry| {
+            if !Arc::ptr_eq(admission, &entry.notify) {
+                return Err(JobError::Unknown(format!("unknown job {id}")));
+            }
+            publish(entry)
+        })
     }
 
     async fn legacy_page(
@@ -5043,7 +4921,10 @@ impl JobManager {
         request: OutputPageRequest,
         wait_ms: u64,
     ) -> JobResult<CallToolResult> {
-        let (target, admission) = self.resolve_output_target(id, request.node, request.stream)?;
+        let (target, admission) = self.with_exposed_job(id, |entry| {
+            let target = self.resolve_output_target(id, entry, request.node, request.stream)?;
+            Ok((target, entry.notify.clone()))
+        })?;
         let wait = Duration::from_millis(wait_ms);
         let manager = &self.inner.shared_jobs;
         let stream = match target {
@@ -5168,58 +5049,59 @@ impl JobManager {
         stream: Option<JobOutputStream>,
         offset: u64,
     ) -> JobResult<SharedOutputAck> {
-        let (target, admission) = self.resolve_output_target(id, node, stream)?;
-        let (coordinate, selected) = match target {
-            OutputTarget::Shared(ReadTarget::Graph(_)) => {
-                return Err(JobError::Unknown(
-                    "Graph root result is a synthesized aggregate; ACK an exact j:<handle>/n:<coordinate> retained result instead".into(),
-                ));
-            }
-            OutputTarget::Shared(ReadTarget::Stream(stream)) => {
-                (stream.coordinate(), stream.stream())
-            }
-            OutputTarget::Legacy(stream) => {
-                return self.with_current_job(id, &admission, |entry| {
+        self.with_exposed_job(id, |entry| {
+            let target = self.resolve_output_target(id, entry, node, stream)?;
+            let (coordinate, selected) = match target {
+                OutputTarget::Shared(ReadTarget::Graph(_)) => {
+                    return Err(JobError::Unknown(
+                        "Graph root result is a synthesized aggregate; ACK an exact j:<handle>/n:<coordinate> retained result instead".into(),
+                    ));
+                }
+                OutputTarget::Shared(ReadTarget::Stream(stream)) => {
+                    (stream.coordinate(), stream.stream())
+                }
+                OutputTarget::Legacy(stream) => {
                     Self::require_standalone_delivery(entry, stream, offset)?;
-                    Self::acknowledge_legacy(entry, stream, offset)
-                });
-            }
-        };
-        let manager = &self.inner.shared_jobs;
-        let owner = manager.job_output_owner(id).map_err(|error| {
-            JobError::Internal(anyhow!(
-                "cannot derive shared Job output owner for {id}: {error:?}"
-            ))
-        })?;
-        let ack = match manager
-            .acknowledge_delivered_output(id, coordinate, selected, owner, offset)
-        {
-            Ok(ack) | Err(OutputError::OutputAckCommitted(ack)) => ack,
-            Err(aw_tools::filesystem::job_manager::Error::InvalidOutput) => {
-                return Err(JobError::Unknown(format!(
-                    "jobs_ack offset {offset} exceeds bytes delivered by jobs_read for this exact output owner"
-                )));
-            }
-            Err(aw_tools::filesystem::job_manager::Error::Busy) => {
-                return Err(JobError::Unknown(
-                    "Job output acknowledgement is blocked by an unresolved persistence transition"
-                        .into(),
-                ));
-            }
-            Err(aw_tools::filesystem::job_manager::Error::ReplayUnknown) => {
-                return Err(JobError::Unknown(
-                    "Job effect is unknown; reconcile before acknowledging output".into(),
-                ));
-            }
-            Err(error) => {
-                return Err(JobError::Internal(anyhow!(
-                    "job {id} node {coordinate} {} acknowledgement failed: {error:?}",
-                    stream_label(selected)
-                )));
-            }
-        };
-        self.finish_ack_cleanup(id, &admission);
-        Ok(ack)
+                    return Self::acknowledge_legacy(entry, stream, offset);
+                }
+            };
+            let manager = &self.inner.shared_jobs;
+            let owner = manager.job_output_owner(id).map_err(|error| {
+                JobError::Internal(anyhow!(
+                    "cannot derive shared Job output owner for {id}: {error:?}"
+                ))
+            })?;
+            let ack = match manager
+                .acknowledge_delivered_output(id, coordinate, selected, owner, offset)
+            {
+                Ok(ack) | Err(OutputError::OutputAckCommitted(ack)) => ack,
+                Err(OutputError::InvalidOutput) => {
+                    return Err(JobError::Unknown(format!(
+                        "jobs_ack offset {offset} exceeds bytes delivered by jobs_read for this exact output owner"
+                    )));
+                }
+                Err(OutputError::Busy) => {
+                    return Err(JobError::Unknown(
+                        "Job output acknowledgement is blocked by an unresolved persistence transition"
+                            .into(),
+                    ));
+                }
+                Err(OutputError::ReplayUnknown) => {
+                    return Err(JobError::Unknown(
+                        "Job effect is unknown; reconcile before acknowledging output".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(JobError::Internal(anyhow!(
+                        "job {id} node {coordinate} {} acknowledgement failed: {error:?}",
+                        stream_label(selected)
+                    )));
+                }
+            };
+            entry.output_cleanup_requested = true;
+            maybe_release_output(entry);
+            Ok(ack)
+        })
     }
 
     pub(crate) fn finish_node_output(
@@ -5228,66 +5110,45 @@ impl JobManager {
         node: Option<usize>,
         stream: Option<JobOutputStream>,
     ) -> JobResult<SharedOutputAck> {
-        sweep_expired(&self.inner);
-        let (manager, graph, admission) = {
-            let state = self.inner.state.lock().expect("job manager lock");
-            let entry = state
-                .available(id)
-                .filter(|e| e.disposition.exposed())
-                .ok_or_else(|| JobError::Unknown(format!("unknown job {id}")))?;
+        self.with_exposed_job(id, |entry| {
             let shared = entry.shared_job.as_ref().ok_or_else(|| {
                 JobError::Unknown("terminal Finish requires canonical shared Job output".into())
             })?;
-            (
-                shared.manager.clone(),
-                entry.shared_graph_authoritative,
-                entry.notify.clone(),
-            )
-        };
-        if graph && node.is_none() && stream.is_some() {
-            return Err(JobError::Unknown(
-                "Graph root Finish cannot select one stream; finish the root or an exact node"
-                    .into(),
-            ));
-        }
-        let owner = manager.job_output_owner(id).map_err(|error| {
-            JobError::Internal(anyhow!(
-                "cannot derive shared Job output owner for {id}: {error:?}"
-            ))
-        })?;
-        let ack = match manager.finish_output_for_owner(id, node, stream, owner) {
-            Ok(ack) | Err(OutputError::OutputAckCommitted(ack)) => ack,
-            Err(aw_tools::filesystem::job_manager::Error::Busy) => {
+            let manager = &shared.manager;
+            if entry.shared_graph_authoritative && node.is_none() && stream.is_some() {
                 return Err(JobError::Unknown(
-                    "Job output is not yet terminal; inspect with jobs_get before finishing".into(),
+                    "Graph root Finish cannot select one stream; finish the root or an exact node"
+                        .into(),
                 ));
             }
-            Err(aw_tools::filesystem::job_manager::Error::ReplayUnknown) => {
-                return Err(JobError::Unknown(
-                    "Job effect is unknown; reconcile before finishing output".into(),
-                ));
-            }
-            Err(error) => {
-                return Err(JobError::Internal(anyhow!(
-                    "job {id} output Finish failed: {error:?}"
-                )));
-            }
-        };
-        self.finish_ack_cleanup(id, &admission);
-        Ok(ack)
-    }
-
-    // A committed ACK remains a fact even when retention expires during cleanup.
-    fn finish_ack_cleanup(&self, id: &str, admission: &Arc<Notify>) {
-        let mut state = self.inner.state.lock().expect("job manager lock");
-        if let Some(entry) = state
-            .jobs
-            .get_mut(id)
-            .filter(|entry| Arc::ptr_eq(&entry.notify, admission))
-        {
+            let owner = manager.job_output_owner(id).map_err(|error| {
+                JobError::Internal(anyhow!(
+                    "cannot derive shared Job output owner for {id}: {error:?}"
+                ))
+            })?;
+            let ack = match manager.finish_output_for_owner(id, node, stream, owner) {
+                Ok(ack) | Err(OutputError::OutputAckCommitted(ack)) => ack,
+                Err(OutputError::Busy) => {
+                    return Err(JobError::Unknown(
+                        "Job output is not yet terminal; inspect with jobs_get before finishing"
+                            .into(),
+                    ));
+                }
+                Err(OutputError::ReplayUnknown) => {
+                    return Err(JobError::Unknown(
+                        "Job effect is unknown; reconcile before finishing output".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(JobError::Internal(anyhow!(
+                        "job {id} output Finish failed: {error:?}"
+                    )));
+                }
+            };
             entry.output_cleanup_requested = true;
             maybe_release_output(entry);
-        }
+            Ok(ack)
+        })
     }
 
     fn finalize_task_result_ts(&self, id: &str) -> JobResult<u64> {
@@ -5325,16 +5186,17 @@ impl JobManager {
             // Legacy/test-only native Tasks predate the shared Process Graph.
             return Ok(OperationId::Bash);
         }
-        let graph = self.inner.shared_jobs.graph(id).map_err(|error| {
-            JobError::Internal(anyhow!(
-                "cannot resolve native Task receipt operation for {id}: {error:?}"
-            ))
-        })?;
-        let operation = graph
-            .steps()
-            .first()
-            .map(|step| step.tool.operation())
-            .ok_or_else(|| JobError::Internal(anyhow!("native Task {id} has no Process node")))?;
+        let operation = self
+            .inner
+            .shared_jobs
+            .exposed_node_status(id, 1)
+            .map_err(|error| {
+                JobError::Internal(anyhow!(
+                    "cannot resolve native Task receipt operation for {id}: {error:?}"
+                ))
+            })?
+            .tool
+            .operation();
         if !matches!(
             operation,
             OperationId::Bash | OperationId::Pwsh | OperationId::Powershell
@@ -5888,7 +5750,7 @@ fn output_error(error: OutputError) -> JobError {
 }
 
 fn no_page_room() -> JobError {
-    JobError::Unknown("job output metadata leaves no room under the response ceiling".into())
+    JobError::Unknown("no complete Job output chunk fits; check the response ceiling, increase the raw limit or use base64".into())
 }
 
 fn stream_path(entry: &JobEntry, stream: JobStream) -> &Path {
@@ -6129,14 +5991,14 @@ fn render_status_locked(inner: &JobManagerInner, entry: &JobEntry) -> String {
         "stdout": {
             "stored_bytes": stdout_stored,
             "acknowledged_bytes": stdout_owner.through,
-            "total_bytes": completion.and_then(|value| value.exact_total(JobStream::Stdout)),
+            "total_bytes": completion.and_then(|value| value.capture(JobStream::Stdout).exact_total()),
             "truncated": completion.is_some_and(|value| value.stdout.truncated),
             "released": stdout_owner.released,
         },
         "stderr": {
             "stored_bytes": stderr_stored,
             "acknowledged_bytes": stderr_owner.through,
-            "total_bytes": completion.and_then(|value| value.exact_total(JobStream::Stderr)),
+            "total_bytes": completion.and_then(|value| value.capture(JobStream::Stderr).exact_total()),
             "truncated": completion.is_some_and(|value| value.stderr.truncated),
             "released": stderr_owner.released,
         },
@@ -8484,9 +8346,8 @@ mod tests {
         fs::write(&job.stdout_path, &data).unwrap();
         manager.finish(
             &job.id,
-            JobCompletion::completed(
-                Some(0),
-                true,
+            JobCompletion::internal_failed(
+                "reader stopped",
                 StreamSummary {
                     total_bytes: data.len() as u64,
                     stored_bytes: data.len() as u64,
@@ -8515,6 +8376,7 @@ mod tests {
         assert!(crate::mcp::stored_receipt_ts(&page).is_some());
         let value: serde_json::Value =
             serde_json::from_str(&page.content[0].as_text().unwrap().text).unwrap();
+        assert!(value["total_bytes"].is_null());
         assert!(value["next_offset"].as_u64().unwrap() < data.len() as u64);
     }
 
@@ -11114,9 +10976,13 @@ mod tests {
             })
             .expect("tight envelope exposes the pre-D6 bare-tail fitting gap");
         let fitted = manager
-            .standalone_process_tail_fitted(&job.id, None, Some(1024), running, |candidate| {
-                decorated_len(candidate) <= ceiling
-            })
+            .standalone_process_tail_fitted(
+                &job.id,
+                None,
+                Some(1024),
+                running.clone(),
+                |candidate| decorated_len(candidate) <= ceiling,
+            )
             .unwrap();
         assert_ne!(fitted, bare);
         assert!(decorated_len(&fitted) <= ceiling);
@@ -11160,6 +11026,12 @@ mod tests {
         unicode_writers.stderr.finish().unwrap();
 
         writers.stdout.finish().unwrap();
+        let sealed =
+            process_tail_with_ceiling(&manager, &job.id, None, None, running, 16 * 1024).unwrap();
+        assert!(
+            sealed.contains("stdout [288..700] drain_incomplete"),
+            "{sealed}"
+        );
         writers.stderr.finish().unwrap();
         let stdout_summary = job.shared_stream_summary(JobStream::Stdout, false);
         let stderr_summary = job.shared_stream_summary(JobStream::Stderr, false);
@@ -11868,6 +11740,7 @@ mod tests {
         let status: serde_json::Value =
             serde_json::from_str(&manager.status(&started.id).unwrap()).unwrap();
         assert_eq!(status["status"], "unknown");
+        assert!(manager.standalone_status(&started.id, None).is_ok());
         let page = manager.standalone_list_fitted(None, 20, |_| true).unwrap();
         assert!(page.contains(&started.id), "{page}");
     }
@@ -11919,6 +11792,9 @@ mod tests {
         let job = manager.create_for_test(30).unwrap();
         claim_shared_shell(&manager, &job);
         job.mark_launched().unwrap();
+        assert!(manager.standalone_status(&job.id, None).is_err());
+        assert!(manager.standalone_cancel_checked(&job.id, None).is_err());
+        assert!(!job.cancel.is_cancelled());
         manager.finish(
             &job.id,
             JobCompletion::completed(
@@ -11984,6 +11860,70 @@ mod tests {
 
         manager.expose_compatibility(&job.id).unwrap();
         assert_eq!(manager.inner.shared_jobs.get(&job.id).unwrap().id, job.id);
+    }
+
+    #[tokio::test]
+    async fn stdin_acceptance_requires_the_original_live_channel() {
+        let manager = JobManager::new(Duration::from_secs(60)).unwrap();
+        let job = manager.create_for_test(30).unwrap();
+        let writers = claim_shared_shell_writers(&manager, &job);
+        job.mark_launched().unwrap();
+        let (sender, mut receiver) = mpsc::channel(1);
+        job.install_process_input(1, sender).unwrap();
+        assert!(job.install_process_input(1, mpsc::channel(1).0).is_err());
+        assert!(
+            !receiver.is_closed(),
+            "duplicate install must preserve custody"
+        );
+        assert!(
+            manager
+                .standalone_send_process_input_checked(
+                    &job.id,
+                    None,
+                    None,
+                    ProcessInput::Eof,
+                    |_| panic!("hidden Job")
+                )
+                .await
+                .is_err()
+        );
+        manager.expose_compatibility(&job.id).unwrap();
+        let (revision, _) = manager.standalone_status(&job.id, None).unwrap();
+        let result = manager
+            .standalone_send_process_input_checked(
+                &job.id,
+                None,
+                Some(revision),
+                ProcessInput::Eof,
+                |_| {
+                    job.retire_process_input(1);
+                    Ok(())
+                },
+            )
+            .now_or_never()
+            .expect("lost custody must not wait for a write");
+        assert!(result.is_err());
+        assert!(
+            receiver.is_closed(),
+            "authority check retired the only channel"
+        );
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            manager.standalone_status(&job.id, None).unwrap().0,
+            revision
+        );
+        writers.stdout.finish().unwrap();
+        writers.stderr.finish().unwrap();
+        manager.finish(
+            &job.id,
+            JobCompletion::completed(
+                Some(0),
+                true,
+                StreamSummary::default(),
+                StreamSummary::default(),
+            ),
+        );
+        manager.shutdown().await.unwrap();
     }
 
     #[test]
@@ -12057,7 +11997,18 @@ mod tests {
             first.expose_compatibility(&job.id).unwrap();
             ids.push(job.id.clone());
         }
+        let full = first.standalone_list_fitted(None, 2, |_| true).unwrap();
+        let fitted = first
+            .standalone_list_fitted(None, 2, |page| {
+                assert!(
+                    first.inner.state.try_lock().is_ok(),
+                    "projection must not hold the Job lock"
+                );
+                page.len() < full.len()
+            })
+            .unwrap();
         let page = first.standalone_list_fitted(None, 1, |_| true).unwrap();
+        assert_eq!(fitted, page);
         let cursor = page
             .lines()
             .find_map(|line| line.strip_prefix("more cursor="))

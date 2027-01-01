@@ -1992,6 +1992,8 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        machine.jobs.expose_compatibility(&started.id).unwrap();
+
         let reference = format!("j:{}", started.id);
         let minimal = ok_text(format!("{reference} sent"));
         let bare_minimal_size = crate::mcp::serialized_json_len(&minimal).unwrap();

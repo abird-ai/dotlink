@@ -46,22 +46,22 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 # Exact reviewed shared-runtime revision. Dotlink must remain standalone: no sibling path dependency.
-aw-control = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60", default-features = false, features = ["wire"] }
-aw-tools = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60", default-features = false, features = ["async", "batch", "durable", "job-wire", "rw", "sandbox"] }
-aw-platform = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60", default-features = false }
-aw-process = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60", features = ["job-output"] }
-aw-mcp-protocol = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60", default-features = false }
+aw-control = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0", default-features = false, features = ["wire"] }
+aw-tools = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0", default-features = false, features = ["async", "batch", "durable", "job-wire", "rw", "sandbox"] }
+aw-platform = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0", default-features = false }
+aw-process = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0", features = ["job-output"] }
+aw-mcp-protocol = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-aw-tools-fs-unix = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60" }
+aw-tools-fs-unix = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0" }
 
 [target.'cfg(windows)'.dependencies]
-aw-tools-fs-win = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60" }
+aw-tools-fs-win = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [dev-dependencies]
-aw-tools = { git = "https://github.com/abird-ai/aw", rev = "02ad6798b324604efe872c666daf72bf93e57f60", default-features = false, features = ["conformance"] }
+aw-tools = { git = "https://github.com/abird-ai/aw", rev = "6af45d4c3ac5097f8ffbdeed80876680c58a14b0", default-features = false, features = ["conformance"] }
 tempfile = "3"
 tower = "0.5"
 

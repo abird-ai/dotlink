@@ -4718,6 +4718,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        machine.jobs.expose_compatibility(&started.id).unwrap();
 
         let reference = format!("j:{}", started.id);
         let arguments = serde_json::json!({
